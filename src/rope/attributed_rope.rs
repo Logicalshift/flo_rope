@@ -814,8 +814,10 @@ Cell:       Deserialize<'de>,
 Attribute:  Deserialize<'de> {
     ///
     /// Deserializes a rope from its serialized form, verifying that the tree structure is
-    /// valid (all node indices are in range, free nodes are empty and branch lengths are
-    /// consistent with their children) before returning it.
+    /// valid before returning it: all node indices are in range, the root node has no
+    /// parent, free nodes are empty and listed only once, parent pointers are consistent
+    /// with the branches that refer to their children, and branch lengths are consistent
+    /// with their children.
     ///
     fn deserialize<D>(deserializer: D) -> Result<AttributedRope<Cell, Attribute>, D::Error>
     where
@@ -847,7 +849,10 @@ Attribute:  Deserialize<'de> {
 #[cfg(feature = "serde")]
 impl<Cell, Attribute> AttributedRope<Cell, Attribute> {
     ///
-    /// Verifies that a rope that has just been deserialized is internally consistent
+    /// Verifies that a rope that has just been deserialized is internally consistent:
+    /// all indices are in range, the root has no parent, the free list contains no
+    /// duplicates, parent pointers match the tree structure and branch lengths match
+    /// their children
     ///
     fn validate_deserialized(&self) -> Result<(), String> {
         let node_count = self.nodes.len();
@@ -857,12 +862,28 @@ impl<Cell, Attribute> AttributedRope<Cell, Attribute> {
             return Err(format!("Root node index {} is out of range (rope has {} nodes)", self.root_node_idx.idx(), node_count));
         }
 
+        // The root node must not have a parent
+        if let Some(parent_idx) = self.nodes[self.root_node_idx.idx()].parent() {
+            return Err(format!("Root node {} must not have a parent but refers to node {}", self.root_node_idx.idx(), parent_idx.idx()));
+        }
+
         // Every free node must be in range and empty
         for free_idx in self.free_nodes.iter() {
             match self.nodes.get(*free_idx) {
                 Some(RopeNode::Empty)    => {}
                 Some(_)                  => return Err(format!("Free node {} is not empty", free_idx)),
                 None                     => return Err(format!("Free node index {} is out of range", free_idx))
+            }
+        }
+
+        // The free node list must not contain duplicates: store_new_node pops from this
+        // list, so a duplicated index would be allocated twice and the second allocation
+        // would overwrite a live node
+        let mut sorted_free_nodes = self.free_nodes.clone();
+        sorted_free_nodes.sort_unstable();
+        for pair in sorted_free_nodes.windows(2) {
+            if pair[0] == pair[1] {
+                return Err(format!("Free node {} is listed more than once", pair[0]));
             }
         }
 
@@ -918,6 +939,17 @@ impl<Cell, Attribute> AttributedRope<Cell, Attribute> {
                 stack.push((node_idx, true));
 
                 if let RopeNode::Branch(branch) = &self.nodes[node_idx] {
+                    // The children of a branch must refer back to it as their parent.
+                    // Editing operations walk parent pointers, so an inconsistent parent
+                    // would panic or corrupt branch lengths on the next edit. (This also
+                    // rejects branches referring to empty nodes or shared children.)
+                    for child_idx in [branch.left, branch.right] {
+                        match self.nodes[child_idx.idx()].parent() {
+                            Some(parent_idx) if parent_idx.idx() == node_idx  => {}
+                            parent                                            => return Err(format!("Node {} is a child of node {} but its parent pointer is {:?}", child_idx.idx(), node_idx, parent))
+                        }
+                    }
+
                     stack.push((branch.right.idx(), false));
                     stack.push((branch.left.idx(), false));
                 }
