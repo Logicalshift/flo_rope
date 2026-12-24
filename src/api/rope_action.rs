@@ -1,9 +1,13 @@
 use std::ops::{Range};
 
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
+
 ///
 /// The editing action that can be performed on a rope
 ///
 #[derive(Clone, PartialEq, Debug)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum RopeAction<Cell, Attribute> {
     /// Replaces a range of text in this rope. The attributes applied to 
     /// the new text will be the same as those applied to the first character 

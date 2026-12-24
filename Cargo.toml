@@ -12,3 +12,7 @@ edition         = "2021"
 keywords        = [ "rope", "text" ]
 
 [dependencies]
+serde          = { version = "1.0", features = ["derive"], optional = true }
+
+[features]
+serde          = ["dep:serde"]
