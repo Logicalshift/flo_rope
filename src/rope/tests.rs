@@ -474,4 +474,72 @@ mod serde_tests {
 
         assert!(action == deserialized);
     }
+
+    // The following tests cover validation gaps: they assert the behaviour we want
+    // (rejection of malformed input) and currently FAIL against the existing validation.
+
+    #[test]
+    fn serde_rejects_inconsistent_parent() {
+        let mut rope = AttributedRope::<u8, ()>::from(vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        rope.split_at(4);
+
+        let mut value: serde_json::Value = serde_json::to_value(&rope).unwrap();
+
+        // Find the leaf nodes and point one leaf's parent at another leaf instead of
+        // the branch that actually references it. Editing operations walk parent
+        // pointers (replace_cells, join_to_right, correct_branch_length), so a rope
+        // with inconsistent parents panics or silently corrupts lengths on the next
+        // edit.
+        let nodes = value["nodes"].as_array().unwrap();
+        let leaf_indices: Vec<usize> = nodes.iter().enumerate()
+            .filter(|(_, node)| node.get("Leaf").is_some())
+            .map(|(idx, _)| idx)
+            .collect();
+        assert!(leaf_indices.len() >= 2, "Test requires at least two leaf nodes");
+
+        let wrong_parent = leaf_indices[1];
+        value["nodes"][leaf_indices[0]]["Leaf"][0] = serde_json::json!(wrong_parent);
+
+        let result: Result<AttributedRope<u8, ()>, _> = serde_json::from_value(value);
+        assert!(result.is_err(),
+            "Deserialization should reject a node whose parent pointer does not match the branch that references it");
+    }
+
+    #[test]
+    fn serde_rejects_duplicate_free_nodes() {
+        let mut rope = AttributedRope::<u8, ()>::from(vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        rope.split_at(4);
+        rope.replace(0..4, vec![]);
+
+        let mut value: serde_json::Value = serde_json::to_value(&rope).unwrap();
+
+        // Duplicate an entry in the free node list. store_new_node pops from this
+        // list, so a duplicated index is allocated twice and the second allocation
+        // overwrites a live node.
+        let free_nodes = value["free_nodes"].as_array().unwrap();
+        assert!(!free_nodes.is_empty(), "Test requires at least one free node");
+        let duplicate = free_nodes[0].clone();
+        value["free_nodes"].as_array_mut().unwrap().push(duplicate);
+
+        let result: Result<AttributedRope<u8, ()>, _> = serde_json::from_value(value);
+        assert!(result.is_err(),
+            "Deserialization should reject duplicate entries in the free node list");
+    }
+
+    #[test]
+    fn serde_rejects_invalid_action_range() {
+        // Ranges with start > end are invalid: applying such an action to a rope
+        // panics (e.g. inside Vec::splice for Replace).
+        let invalid_actions = [
+            r#"{"Replace":[{"start":5,"end":2},[9]]}"#,
+            r#"{"SetAttributes":[{"start":5,"end":2},null]}"#,
+            r#"{"ReplaceAttributes":[{"start":5,"end":2},[9],null]}"#,
+        ];
+
+        for json in invalid_actions {
+            let result: Result<RopeAction<u8, ()>, _> = serde_json::from_str(json);
+            assert!(result.is_err(),
+                "Deserialization should reject a RopeAction range with start > end: {}", json);
+        }
+    }
 }
