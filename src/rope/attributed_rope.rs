@@ -382,7 +382,7 @@ where
     fn replace_cells<Cells: Iterator<Item=Cell>>(&mut self, leaf_node_idx: RopeNodeIndex, range: Range<usize>, new_cells: Cells) {
         self.verify_tree("Pre replace_cells");
 
-        if let RopeNode::Leaf(parent_idx, cells, _attributes) = &mut self.nodes[leaf_node_idx.idx()] {
+        if let RopeNode::Leaf(parent_idx, cells, attributes) = &mut self.nodes[leaf_node_idx.idx()] {
             // Adjust the range to fit in the cell range
             let mut range = range;
             if range.start > cells.len()    { range.start = cells.len(); }
@@ -394,6 +394,11 @@ where
             // Substitute in the new cells
             cells.splice(range, new_cells);
             let length_diff = (cells.len() as i64) - old_length;
+
+            if cells.is_empty() {
+                // Empty nodes are always considered to have the default attributes
+                *attributes = Arc::new(Attribute::default());
+            }
 
             // Update the lengths in the branches above this node
             let mut parent_idx = *parent_idx;
