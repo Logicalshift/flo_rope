@@ -37,10 +37,6 @@ where
 
     /// The changes that have ocurred since the last time this rope was pulled from (kept in ascending order)
     changes: Vec<RopePendingChange>,
-
-    /// True if this rope was created in a 'pre-charged' state, meaning that the first pull will
-    /// return the entire current state of the rope rather than changes from the last pull
-    precharged: bool
 }
 
 impl<BaseRope, PullFn> PullRope<BaseRope, PullFn>
@@ -59,7 +55,6 @@ where
             rope:       rope,
             pull_fn:    pull_fn,
             changes:    vec![],
-            precharged: false
         }
     }
 
@@ -74,12 +69,20 @@ where
     /// rope is created: the consumer is responsible for making the initial pull.
     ///
     pub fn from_precharged(rope: BaseRope, pull_fn: PullFn) -> PullRope<BaseRope, PullFn> {
-        PullRope {
+        // Set up as if the rope had just been created from empty and then filled with its entire
+        // contents: queue the whole rope as a single insertion change
+        let mut pull_rope = PullRope {
             rope:       rope,
             pull_fn:    pull_fn,
             changes:    vec![],
-            precharged: true
+        };
+
+        let rope_len = pull_rope.rope.len();
+        if rope_len > 0 {
+            pull_rope.mark_change(0..0, rope_len, true);
         }
+
+        pull_rope
     }
 
     ///
@@ -322,25 +325,6 @@ where
         // Remove the pending changes from the rope
         let mut pending_changes = vec![];
         mem::swap(&mut self.changes, &mut pending_changes);
-
-        // If this rope was created in a 'pre-charged' state then the first pull returns the
-        // entire current state of the rope rather than the changes recorded since it was
-        // created: any recorded changes are relative to that initial state and are subsumed
-        // by the full state
-        if self.precharged {
-            self.precharged = false;
-
-            let rope_len = self.rope.len();
-            pending_changes = if rope_len > 0 {
-                vec![RopePendingChange {
-                    original_range:     0..0,
-                    new_range:          0..rope_len,
-                    changed_attributes: true
-                }]
-            } else {
-                vec![]
-            };
-        }
 
         // Merge adjacent changes that are contiguous in both the original and new rope when one
         // of them has changed attributes. Attribute runs can span the boundary between two
