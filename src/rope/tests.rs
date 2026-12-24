@@ -265,6 +265,28 @@ fn replace_at_end_of_attribute_range() {
 }
 
 #[test]
+fn insert_after_deleting_all_inherits_deleted_attribute() {
+    // Quirk: attributes are taken from the cell to the left of the replacement point. When the
+    // rope has been emptied, the value should be the default attribute (there is no cell to the
+    // left), but instead the attribute of the last cell that was deleted is retained. This means
+    // an insertion into an empty rope can unexpectedly pick up an attribute that was applied
+    // before the rope was cleared.
+    let mut rope = AttributedRope::<_, i64>::from(vec![1, 2, 3, 4]);
+
+    // Set an attribute on the last cell, then delete the entire rope
+    rope.set_attributes(3..4, 7);
+    rope.replace(0..4, vec![]);
+    assert!(rope.len() == 0);
+
+    // Inserting into the now-empty rope should use the default attribute, but instead inherits
+    // the attribute of the deleted cell
+    rope.replace(0..0, vec![9, 10]);
+
+    assert!(rope.read_cells(0..rope.len()).cloned().collect::<Vec<_>>() == vec![9, 10]);
+    assert!(rope.read_attributes(0) == (&0, 0..2), "Inserted cells inherited a deleted attribute: {:?}", rope.read_attributes(0));
+}
+
+#[test]
 fn utf_from_string() {
     let rope = AttributedRope::<_, ()>::from_str("Test");
     assert!(rope.to_string_lossy() == "Test".to_string());
