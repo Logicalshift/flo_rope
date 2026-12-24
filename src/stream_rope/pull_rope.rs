@@ -26,8 +26,9 @@ struct RopePendingChange {
 ///
 pub struct PullRope<BaseRope, PullFn> 
 where 
-BaseRope:   RopeMut, 
-PullFn:     Fn() -> () {
+    BaseRope:   RopeMut, 
+    PullFn:     Fn() -> (),
+{
     /// The rope that this will pull changes from
     rope: BaseRope,
 
@@ -40,8 +41,9 @@ PullFn:     Fn() -> () {
 
 impl<BaseRope, PullFn> PullRope<BaseRope, PullFn>
 where 
-BaseRope:   RopeMut, 
-PullFn:     Fn() -> () {
+    BaseRope:   RopeMut, 
+    PullFn:     Fn() -> (),
+{
     ///
     /// Creates a new pull rope from a base rope and a pull function
     /// 
@@ -338,8 +340,9 @@ PullFn:     Fn() -> () {
 
 impl<BaseRope, PullFn> Rope for PullRope<BaseRope, PullFn>
 where 
-BaseRope:   RopeMut, 
-PullFn:     Fn() -> () {
+    BaseRope:   RopeMut, 
+    PullFn:     Fn() -> (),
+{
     /// A 'cell' or character in the rope. For a UTF-8 rope this could be `u8`, for xample
     type Cell = BaseRope::Cell;
 
