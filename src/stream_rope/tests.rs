@@ -77,6 +77,185 @@ fn notify_attribute_changes() {
 }
 
 #[test]
+fn pull_precharged_returns_full_state() {
+    let mut rope = PullRope::from_precharged(AttributedRope::<u8, ()>::from(vec![1, 2, 3]), || {});
+
+    let pulled = rope.pull_changes().collect::<Vec<_>>();
+    assert!(pulled == vec![RopeAction::ReplaceAttributes(0..0, vec![1, 2, 3], ())]);
+
+    // Subsequent pulls return no changes until the rope is edited again
+    let pulled = rope.pull_changes().collect::<Vec<_>>();
+    assert!(pulled == vec![]);
+}
+
+#[test]
+fn pull_precharged_empty_rope() {
+    let mut rope = PullRope::from_precharged(AttributedRope::<u8, ()>::new(), || {});
+
+    let pulled = rope.pull_changes().collect::<Vec<_>>();
+    assert!(pulled == vec![]);
+}
+
+#[test]
+fn pull_precharged_with_multiple_attributes() {
+    let mut source = AttributedRope::<u8, u8>::from(vec![1, 2, 3, 4]);
+    source.set_attributes(2..4, 7);
+
+    let mut rope = PullRope::from_precharged(source, || {});
+
+    let pulled = rope.pull_changes().collect::<Vec<_>>();
+    // The full state is returned as a series of insertions, working backwards from the end of the rope
+    assert!(pulled == vec![
+        RopeAction::ReplaceAttributes(0..0, vec![3, 4], 7),
+        RopeAction::ReplaceAttributes(0..0, vec![1, 2], 0)
+    ]);
+}
+
+#[test]
+fn pull_precharged_after_replace_before_pull() {
+    let mut rope = PullRope::from_precharged(AttributedRope::<u8, ()>::from(vec![1, 2, 3]), || {});
+
+    // Change the rope before the initial state has been pulled
+    rope.replace(1..2, vec![9, 9]);
+
+    let pulled = rope.pull_changes().collect::<Vec<_>>();
+    assert!(pulled == vec![RopeAction::ReplaceAttributes(0..0, vec![1, 9, 9, 3], ())]);
+}
+
+#[test]
+fn pull_precharged_after_append_before_pull() {
+    let mut rope = PullRope::from_precharged(AttributedRope::<u8, ()>::from(vec![1, 2, 3]), || {});
+
+    // Append to the rope before the initial state has been pulled
+    rope.replace(3..3, vec![4, 5]);
+
+    let pulled = rope.pull_changes().collect::<Vec<_>>();
+    assert!(pulled == vec![RopeAction::ReplaceAttributes(0..0, vec![1, 2, 3, 4, 5], ())]);
+}
+
+#[test]
+fn pull_precharged_after_multiple_changes_before_pull() {
+    let mut rope = PullRope::from_precharged(AttributedRope::<u8, ()>::from(vec![1, 2, 3, 4, 5]), || {});
+
+    // Make several changes to the rope before the initial state has been pulled
+    rope.replace(1..2, vec![8]);
+    rope.replace(3..5, vec![6, 7, 8, 9]);
+    rope.replace(0..0, vec![0]);
+
+    let pulled = rope.pull_changes().collect::<Vec<_>>();
+    assert!(pulled == vec![RopeAction::ReplaceAttributes(0..0, vec![0, 1, 8, 3, 6, 7, 8, 9], ())]);
+}
+
+#[test]
+fn pull_precharged_after_attribute_change_before_pull() {
+    let source      = AttributedRope::<u8, u8>::from(vec![1, 2, 3, 4]);
+    let mut rope    = PullRope::from_precharged(source, || {});
+
+    // Change the attributes of the rope before the initial state has been pulled
+    rope.set_attributes(1..3, 5);
+
+    let pulled = rope.pull_changes().collect::<Vec<_>>();
+    assert!(pulled == vec![
+        RopeAction::ReplaceAttributes(0..0, vec![4], 0),
+        RopeAction::ReplaceAttributes(0..0, vec![2, 3], 5),
+        RopeAction::ReplaceAttributes(0..0, vec![1], 0)
+    ]);
+}
+
+#[test]
+fn pull_precharged_actions_rebuild_rope() {
+    let mut source = AttributedRope::<u8, u8>::from(vec![1, 2, 3, 4, 5]);
+    source.set_attributes(1..3, 9);
+    source.replace(3..5, vec![7, 8, 9]);
+
+    let mut rope = PullRope::from_precharged(source, || {});
+
+    // Apply the pulled actions to an empty rope: the result should match the state of the source rope
+    let mut target = AttributedRope::<u8, u8>::new();
+    rope.pull_changes().for_each(|action| target.edit(action));
+
+    assert!(target.read_cells(0..target.len()).cloned().collect::<Vec<_>>() == vec![1, 2, 3, 7, 8, 9]);
+
+    let (attr, range) = target.read_attributes(0);
+    assert!(attr == &0 && range == (0..1));
+
+    let (attr, range) = target.read_attributes(1);
+    assert!(attr == &9 && range == (1..6));
+
+    let (attr, range) = target.read_attributes(4);
+    assert!(attr == &9 && range == (1..6));
+}
+
+#[test]
+fn pull_precharged_then_normal_pulls() {
+    let mut rope = PullRope::from_precharged(AttributedRope::<u8, ()>::from(vec![1, 2, 3]), || {});
+
+    // The first pull returns the full state of the rope
+    let pulled = rope.pull_changes().collect::<Vec<_>>();
+    assert!(pulled == vec![RopeAction::ReplaceAttributes(0..0, vec![1, 2, 3], ())]);
+
+    // Subsequent pulls return changes from the last pull as normal
+    rope.replace(1..2, vec![9]);
+
+    let pulled = rope.pull_changes().collect::<Vec<_>>();
+    assert!(pulled == vec![RopeAction::Replace(1..2, vec![9])]);
+}
+
+#[test]
+fn empty_rope_filled_then_attribute_change_pulls_correct_state() {
+    let mut rope = PullRope::from(AttributedRope::<u8, u8>::new(), || {});
+
+    // Fill an initially-empty rope with [1, 2, 3, 4, 5]: this creates the same pending change that
+    // a pre-charged PullRope is created with
+    rope.replace_attributes(0..0, vec![1, 2, 3, 4, 5], 0);
+
+    // Edit the rope before the initial state has been pulled
+    rope.set_attributes(1..3, 5);
+    rope.replace(3..5, vec![6, 7, 8, 9]);
+
+    // The pulled changes should reproduce the rope exactly when applied to an empty rope
+    let mut target = AttributedRope::<u8, u8>::new();
+    rope.pull_changes().for_each(|action| target.edit(action));
+
+    let expected_cells = rope.read_cells(0..rope.len()).cloned().collect::<Vec<_>>();
+    let actual_cells   = target.read_cells(0..target.len()).cloned().collect::<Vec<_>>();
+    assert!(actual_cells == expected_cells, "Cells differ: pulled {:?} != rope {:?}", actual_cells, expected_cells);
+
+    // Check the attribute runs too
+    let mut pos = 0;
+    while pos < rope.len() {
+        let (expected_attr, expected_range) = rope.read_attributes(pos);
+        let (actual_attr, actual_range)     = target.read_attributes(pos);
+
+        assert!(actual_attr == expected_attr && actual_range == expected_range,
+            "Attribute run at {} differs: pulled {:?} {:?} != rope {:?} {:?}",
+            pos, actual_attr, actual_range, expected_attr, expected_range);
+
+        pos = expected_range.end;
+    }
+}
+
+#[test]
+fn empty_rope_filled_then_extend_past_end_pulls_correct_state() {
+    let mut rope = PullRope::from(AttributedRope::<u8, ()>::new(), || {});
+
+    // Fill an initially-empty rope with [1, 2, 3]: this creates the same pending change that a
+    // pre-charged PullRope is created with
+    rope.replace(0..0, vec![1, 2, 3]);
+
+    // Replace a range that extends beyond the end of the rope before the initial state is pulled
+    rope.replace(1..5, vec![9]);
+
+    // The pulled changes should reproduce the rope exactly when applied to an empty rope
+    let mut target = AttributedRope::<u8, ()>::new();
+    rope.pull_changes().for_each(|action| target.edit(action));
+
+    let expected_cells = rope.read_cells(0..rope.len()).cloned().collect::<Vec<_>>();
+    let actual_cells   = target.read_cells(0..target.len()).cloned().collect::<Vec<_>>();
+    assert!(actual_cells == expected_cells, "Cells differ: pulled {:?} != rope {:?}", actual_cells, expected_cells);
+}
+
+#[test]
 fn concat_str() {
     // Two pull ropes to represent the left and right-hand side of the stream
     let mut lhs             = PullRope::from(AttributedRope::<u8, ()>::new(), || {});

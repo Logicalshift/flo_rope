@@ -36,7 +36,11 @@ where
     pull_fn: PullFn,
 
     /// The changes that have ocurred since the last time this rope was pulled from (kept in ascending order)
-    changes: Vec<RopePendingChange>
+    changes: Vec<RopePendingChange>,
+
+    /// True if this rope was created in a 'pre-charged' state, meaning that the first pull will
+    /// return the entire current state of the rope rather than changes from the last pull
+    precharged: bool
 }
 
 impl<BaseRope, PullFn> PullRope<BaseRope, PullFn>
@@ -54,7 +58,27 @@ where
         PullRope {
             rope:       rope,
             pull_fn:    pull_fn,
-            changes:    vec![]
+            changes:    vec![],
+            precharged: false
+        }
+    }
+
+    ///
+    /// Creates a new pull rope from a base rope and a pull function, 'pre-charged' with the
+    /// current state of the rope
+    ///
+    /// The first call to `pull_changes` will return the entire current state of the rope rather
+    /// than changes from the last pull: this allows a consumer to build up a complete
+    /// representation of the rope. Any changes made to the rope before the first pull are
+    /// included in the state returned by that pull. The pull function is not called when the
+    /// rope is created: the consumer is responsible for making the initial pull.
+    ///
+    pub fn from_precharged(rope: BaseRope, pull_fn: PullFn) -> PullRope<BaseRope, PullFn> {
+        PullRope {
+            rope:       rope,
+            pull_fn:    pull_fn,
+            changes:    vec![],
+            precharged: true
         }
     }
 
@@ -291,6 +315,25 @@ where
         // Remove the pending changes from the rope
         let mut pending_changes = vec![];
         mem::swap(&mut self.changes, &mut pending_changes);
+
+        // If this rope was created in a 'pre-charged' state then the first pull returns the
+        // entire current state of the rope rather than the changes recorded since it was
+        // created: any recorded changes are relative to that initial state and are subsumed
+        // by the full state
+        if self.precharged {
+            self.precharged = false;
+
+            let rope_len = self.rope.len();
+            pending_changes = if rope_len > 0 {
+                vec![RopePendingChange {
+                    original_range:     0..0,
+                    new_range:          0..rope_len,
+                    changed_attributes: true
+                }]
+            } else {
+                vec![]
+            };
+        }
 
         // Create an iterator to return the actions for these changes
         // Changes are returned in reverse so these edits can be applied directly to another rope in the original state
