@@ -41,10 +41,15 @@
 //! 
 //! ### `serde`
 //! 
-//! When the `serde` feature is enabled, `AttributedRope`, `RopeNode`, `RopeBranch`,
-//! `RopeNodeIndex` and `RopeAction` implement `Serialize` and `Deserialize` (provided
-//! their cell and attribute types do). Deserializing a rope verifies that its tree
-//! structure is valid before returning it.
+//! When the `serde` feature is enabled, `AttributedRope` and `RopeAction` implement
+//! `Serialize` and `Deserialize` (provided their cell and attribute types do).
+//!
+//! Ropes are serialized as a list of attribute runs — `[ [ <attribute>, [ <cells> ] ], ... ]` —
+//! where each run is a maximal range of cells sharing the same attribute. This preserves the
+//! contents and attributes of the rope but not its internal tree structure: deserializing
+//! rebuilds the rope using its normal editing operations. `RopeNode`, `RopeBranch` and
+//! `RopeNodeIndex` also implement `Serialize` and `Deserialize` for working with the
+//! internal node representation directly.
 
 pub mod api;
 pub mod rope;

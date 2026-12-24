@@ -421,51 +421,6 @@ mod serde_tests {
     }
 
     #[test]
-    fn serde_rejects_out_of_range_root_node() {
-        let rope = AttributedRope::<u8, ()>::from(vec![1, 2, 3]);
-        let mut value: serde_json::Value = serde_json::to_value(&rope).unwrap();
-
-        value["root_node_idx"] = serde_json::json!(99);
-
-        let result: Result<AttributedRope<u8, ()>, _> = serde_json::from_value(value);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn serde_rejects_incorrect_branch_length() {
-        let mut rope = AttributedRope::<u8, ()>::from(vec![1, 2, 3, 4, 5, 6, 7, 8]);
-        rope.split_at(4);
-
-        let mut value: serde_json::Value = serde_json::to_value(&rope).unwrap();
-
-        // Find the branch node and corrupt its length
-        let nodes = value["nodes"].as_array_mut().unwrap();
-        let branch = nodes.iter_mut()
-            .find(|node| node.get("Branch").is_some())
-            .expect("Rope should contain a branch node");
-        branch["Branch"]["length"] = serde_json::json!(999);
-
-        let result: Result<AttributedRope<u8, ()>, _> = serde_json::from_value(value);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn serde_rejects_non_empty_free_node() {
-        let mut rope = AttributedRope::<u8, ()>::from(vec![1, 2, 3, 4, 5, 6, 7, 8]);
-        rope.split_at(4);
-        rope.replace(0..4, vec![]);
-
-        let mut value: serde_json::Value = serde_json::to_value(&rope).unwrap();
-
-        // Mark a non-empty node as free (node 2 is the remaining leaf node after the split and replace)
-        let free_nodes = value["free_nodes"].as_array_mut().unwrap();
-        free_nodes.push(serde_json::json!(2));
-
-        let result: Result<AttributedRope<u8, ()>, _> = serde_json::from_value(value);
-        assert!(result.is_err());
-    }
-
-    #[test]
     fn serde_round_trip_rope_action() {
         let action = RopeAction::ReplaceAttributes(2..5, vec![1u8, 2, 3], 7i64);
 
@@ -473,57 +428,6 @@ mod serde_tests {
         let deserialized: RopeAction<u8, i64> = serde_json::from_str(&serialized).unwrap();
 
         assert!(action == deserialized);
-    }
-
-    // The following tests cover validation gaps: they assert the behaviour we want
-    // (rejection of malformed input) and currently FAIL against the existing validation.
-
-    #[test]
-    fn serde_rejects_inconsistent_parent() {
-        let mut rope = AttributedRope::<u8, ()>::from(vec![1, 2, 3, 4, 5, 6, 7, 8]);
-        rope.split_at(4);
-
-        let mut value: serde_json::Value = serde_json::to_value(&rope).unwrap();
-
-        // Find the leaf nodes and point one leaf's parent at another leaf instead of
-        // the branch that actually references it. Editing operations walk parent
-        // pointers (replace_cells, join_to_right, correct_branch_length), so a rope
-        // with inconsistent parents panics or silently corrupts lengths on the next
-        // edit.
-        let nodes = value["nodes"].as_array().unwrap();
-        let leaf_indices: Vec<usize> = nodes.iter().enumerate()
-            .filter(|(_, node)| node.get("Leaf").is_some())
-            .map(|(idx, _)| idx)
-            .collect();
-        assert!(leaf_indices.len() >= 2, "Test requires at least two leaf nodes");
-
-        let wrong_parent = leaf_indices[1];
-        value["nodes"][leaf_indices[0]]["Leaf"][0] = serde_json::json!(wrong_parent);
-
-        let result: Result<AttributedRope<u8, ()>, _> = serde_json::from_value(value);
-        assert!(result.is_err(),
-            "Deserialization should reject a node whose parent pointer does not match the branch that references it");
-    }
-
-    #[test]
-    fn serde_rejects_duplicate_free_nodes() {
-        let mut rope = AttributedRope::<u8, ()>::from(vec![1, 2, 3, 4, 5, 6, 7, 8]);
-        rope.split_at(4);
-        rope.replace(0..4, vec![]);
-
-        let mut value: serde_json::Value = serde_json::to_value(&rope).unwrap();
-
-        // Duplicate an entry in the free node list. store_new_node pops from this
-        // list, so a duplicated index is allocated twice and the second allocation
-        // overwrites a live node.
-        let free_nodes = value["free_nodes"].as_array().unwrap();
-        assert!(!free_nodes.is_empty(), "Test requires at least one free node");
-        let duplicate = free_nodes[0].clone();
-        value["free_nodes"].as_array_mut().unwrap().push(duplicate);
-
-        let result: Result<AttributedRope<u8, ()>, _> = serde_json::from_value(value);
-        assert!(result.is_err(),
-            "Deserialization should reject duplicate entries in the free node list");
     }
 
     #[test]
@@ -543,6 +447,19 @@ mod serde_tests {
         }
     }
 
+    #[test]
+    fn serde_rejects_malformed_format() {
+        // The format is a list of [ <attribute>, [ <cells> ] ] runs; anything else is rejected
+        assert!(serde_json::from_str::<AttributedRope<u8, i64>>(r#"[[5]]"#).is_err(),
+            "a run without its cell list should be rejected");
+        assert!(serde_json::from_str::<AttributedRope<u8, i64>>(r#"[[5,[1,2]]"#).is_err(),
+            "truncated JSON should be rejected");
+        assert!(serde_json::from_str::<AttributedRope<u8, i64>>(r#"[5,[1,2]]"#).is_err(),
+            "a bare run (not wrapped in a list of runs) should be rejected");
+        assert!(serde_json::from_str::<AttributedRope<u8, i64>>(r#"{"nodes":[],"root_node_idx":0,"free_nodes":[]}"#).is_err(),
+            "the old internal-structure format should no longer be accepted");
+    }
+
     // Format-compatibility fixtures: this hard-coded JSON must always deserialize to the
     // same rope. If these tests fail, the serialized format has changed — only update the
     // fixtures when a format change is intended (the generating operations are documented
@@ -552,9 +469,9 @@ mod serde_tests {
     fn serde_format_fixture_branched_rope() {
         // Generated by: AttributedRope::<u8, i64>::from(vec![1,2,3,4,5,6,7,8]),
         // split_at(4), set_attributes(0..2, 5), replace(6..8, vec![])
-        // Covers: nested Branch nodes (null and non-null parents), Leaf nodes with parent
-        // indices, non-default attribute values and branch lengths.
-        let json = r#"{"nodes":[{"Branch":{"left":1,"right":2,"length":6,"parent":null}},{"Branch":{"left":3,"right":4,"length":4,"parent":0}},{"Leaf":[0,[5,6],0]},{"Leaf":[1,[1,2],5]},{"Leaf":[1,[3,4],0]}],"root_node_idx":0,"free_nodes":[]}"#;
+        // Covers: multiple attribute runs with different (including non-default) attributes.
+        // The format is a list of runs: [ [ <attribute>, [ <cells> ] ], ... ]
+        let json = r#"[[5,[1,2]],[0,[3,4,5,6]]]"#;
 
         let rope: AttributedRope<u8, i64> = serde_json::from_str(json)
             .expect("hard-coded format fixture must keep deserializing");
@@ -574,8 +491,8 @@ mod serde_tests {
     fn serde_format_fixture_freed_nodes() {
         // Generated by: AttributedRope::<u8, i64>::from(vec![1,2,3,4,5,6,7,8]),
         // split_at(4), replace(0..4, vec![])
-        // Covers: Empty nodes, a non-empty free_nodes list and a non-zero root_node_idx.
-        let json = r#"{"nodes":["Empty","Empty",{"Leaf":[null,[5,6,7,8],0]}],"root_node_idx":2,"free_nodes":[1,0]}"#;
+        // Covers: a single attribute run with the default attribute.
+        let json = r#"[[0,[5,6,7,8]]]"#;
 
         let rope: AttributedRope<u8, i64> = serde_json::from_str(json)
             .expect("hard-coded format fixture must keep deserializing");
