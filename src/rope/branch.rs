@@ -1,9 +1,13 @@
 use super::node::*;
 
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
+
 ///
 /// Represents a branch in a rope
 ///
 #[derive(Copy, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct RopeBranch {
     /// The left-hand side of the rope (first part of the string)
     pub left: RopeNodeIndex,

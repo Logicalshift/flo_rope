@@ -358,3 +358,120 @@ fn unequal_attribute_values() {
     assert!(rope1 != rope2);
     assert!(rope2 != rope1);
 }
+
+#[cfg(feature = "serde")]
+mod serde_tests {
+    use super::*;
+
+    #[test]
+    fn serde_round_trip_empty_rope() {
+        let rope = AttributedRope::<u8, ()>::new();
+
+        let serialized   = serde_json::to_string(&rope).unwrap();
+        let deserialized: AttributedRope<u8, ()> = serde_json::from_str(&serialized).unwrap();
+
+        // Note: the PartialEq implementation does not support empty ropes, so compare contents directly
+        assert!(deserialized.len() == 0);
+        assert!(deserialized.read_cells(0..0).count() == 0);
+    }
+
+    #[test]
+    fn serde_round_trip_single_node() {
+        let rope = AttributedRope::<_, ()>::from(vec![1, 2, 3, 4, 5]);
+
+        let serialized   = serde_json::to_string(&rope).unwrap();
+        let deserialized: AttributedRope<u8, ()> = serde_json::from_str(&serialized).unwrap();
+
+        assert!(rope == deserialized);
+        assert!(deserialized.read_cells(0..5).cloned().collect::<Vec<_>>() == vec![1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn serde_round_trip_after_edits() {
+        let mut rope = AttributedRope::<_, i64>::from(vec![1, 2, 3, 4, 5, 6, 7, 8]);
+
+        rope.set_attributes(3..6, 2);
+        rope.replace(2..4, vec![9, 10]);
+        rope.replace_attributes(0..1, vec![42], 1);
+
+        let serialized   = serde_json::to_string(&rope).unwrap();
+        let deserialized: AttributedRope<u8, i64> = serde_json::from_str(&serialized).unwrap();
+
+        assert!(rope == deserialized);
+
+        // The deserialized rope should also support further editing
+        let mut edited = deserialized;
+        edited.replace(0..edited.len(), vec![]);
+        assert!(edited.len() == 0);
+    }
+
+    #[test]
+    fn serde_round_trip_after_splits() {
+        let mut rope = AttributedRope::<_, ()>::from(vec![1, 2, 3, 4, 5, 6, 7, 8]);
+
+        rope.split_at(4);
+        rope.split_at(2);
+        rope.split_at(6);
+
+        let serialized   = serde_json::to_string(&rope).unwrap();
+        let deserialized: AttributedRope<u8, ()> = serde_json::from_str(&serialized).unwrap();
+
+        assert!(rope == deserialized);
+        assert!(deserialized.read_cells(0..8).cloned().collect::<Vec<_>>() == vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn serde_rejects_out_of_range_root_node() {
+        let rope = AttributedRope::<u8, ()>::from(vec![1, 2, 3]);
+        let mut value: serde_json::Value = serde_json::to_value(&rope).unwrap();
+
+        value["root_node_idx"] = serde_json::json!(99);
+
+        let result: Result<AttributedRope<u8, ()>, _> = serde_json::from_value(value);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn serde_rejects_incorrect_branch_length() {
+        let mut rope = AttributedRope::<u8, ()>::from(vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        rope.split_at(4);
+
+        let mut value: serde_json::Value = serde_json::to_value(&rope).unwrap();
+
+        // Find the branch node and corrupt its length
+        let nodes = value["nodes"].as_array_mut().unwrap();
+        let branch = nodes.iter_mut()
+            .find(|node| node.get("Branch").is_some())
+            .expect("Rope should contain a branch node");
+        branch["Branch"]["length"] = serde_json::json!(999);
+
+        let result: Result<AttributedRope<u8, ()>, _> = serde_json::from_value(value);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn serde_rejects_non_empty_free_node() {
+        let mut rope = AttributedRope::<u8, ()>::from(vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        rope.split_at(4);
+        rope.replace(0..4, vec![]);
+
+        let mut value: serde_json::Value = serde_json::to_value(&rope).unwrap();
+
+        // Mark a non-empty node as free (node 2 is the remaining leaf node after the split and replace)
+        let free_nodes = value["free_nodes"].as_array_mut().unwrap();
+        free_nodes.push(serde_json::json!(2));
+
+        let result: Result<AttributedRope<u8, ()>, _> = serde_json::from_value(value);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn serde_round_trip_rope_action() {
+        let action = RopeAction::ReplaceAttributes(2..5, vec![1u8, 2, 3], 7i64);
+
+        let serialized   = serde_json::to_string(&action).unwrap();
+        let deserialized: RopeAction<u8, i64> = serde_json::from_str(&serialized).unwrap();
+
+        assert!(action == deserialized);
+    }
+}

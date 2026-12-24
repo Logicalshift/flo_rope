@@ -36,6 +36,15 @@
 //! rope.replace(1..3, vec![42]);
 //! assert!(rope.read_cells(0..rope.len()).cloned().collect::<Vec<_>>() == vec![1,42,4,5,6,7,8]);
 //! ```
+//! 
+//! ## Features
+//! 
+//! ### `serde`
+//! 
+//! When the `serde` feature is enabled, `AttributedRope`, `RopeNode`, `RopeBranch`,
+//! `RopeNodeIndex` and `RopeAction` implement `Serialize` and `Deserialize` (provided
+//! their cell and attribute types do). Deserializing a rope verifies that its tree
+//! structure is valid before returning it.
 
 pub mod api;
 pub mod rope;

@@ -9,6 +9,9 @@ use std::iter;
 use std::sync::*;
 use std::ops::{Range};
 
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Deserializer, Serialize};
+
 /// The number of cells where we would rather split the rope than splice an existing cell
 ///
 /// (We don't need to always append at the end of a string as inserting in the middle will still be
@@ -28,6 +31,7 @@ const SPLIT_LENGTH: usize = 32;
 /// more suitable as they can dynamically notify about their updates.
 ///
 #[derive(Clone)]
+#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct AttributedRope<Cell, Attribute> {
     /// The nodes that make up this rope
     pub (super) nodes: Vec<RopeNode<Cell, Attribute>>,
@@ -800,5 +804,143 @@ Cell:       Clone,
 Attribute:  PartialEq+Clone+Default {
     fn default() -> AttributedRope<Cell, Attribute> {
         Self::new()
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de, Cell, Attribute> Deserialize<'de> for AttributedRope<Cell, Attribute>
+where
+Cell:       Deserialize<'de>,
+Attribute:  Deserialize<'de> {
+    ///
+    /// Deserializes a rope from its serialized form, verifying that the tree structure is
+    /// valid (all node indices are in range, free nodes are empty and branch lengths are
+    /// consistent with their children) before returning it.
+    ///
+    fn deserialize<D>(deserializer: D) -> Result<AttributedRope<Cell, Attribute>, D::Error>
+    where
+    D:      Deserializer<'de> {
+        use serde::de::Error;
+
+        // Deserialize into a temporary structure so that the rope can be validated before use
+        #[derive(Deserialize)]
+        struct RopeData<Cell, Attribute> {
+            nodes:          Vec<RopeNode<Cell, Attribute>>,
+            root_node_idx:  RopeNodeIndex,
+            free_nodes:     Vec<usize>
+        }
+
+        let data = RopeData::deserialize(deserializer)?;
+
+        let rope = AttributedRope {
+            nodes:          data.nodes,
+            root_node_idx:  data.root_node_idx,
+            free_nodes:     data.free_nodes
+        };
+
+        rope.validate_deserialized().map_err(D::Error::custom)?;
+
+        Ok(rope)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<Cell, Attribute> AttributedRope<Cell, Attribute> {
+    ///
+    /// Verifies that a rope that has just been deserialized is internally consistent
+    ///
+    fn validate_deserialized(&self) -> Result<(), String> {
+        let node_count = self.nodes.len();
+
+        // The root node must refer to a valid node
+        if self.root_node_idx.idx() >= node_count {
+            return Err(format!("Root node index {} is out of range (rope has {} nodes)", self.root_node_idx.idx(), node_count));
+        }
+
+        // Every free node must be in range and empty
+        for free_idx in self.free_nodes.iter() {
+            match self.nodes.get(*free_idx) {
+                Some(RopeNode::Empty)    => {}
+                Some(_)                  => return Err(format!("Free node {} is not empty", free_idx)),
+                None                     => return Err(format!("Free node index {} is out of range", free_idx))
+            }
+        }
+
+        // Every node index referenced by a node must be in range
+        for (node_idx, node) in self.nodes.iter().enumerate() {
+            match node {
+                RopeNode::Leaf(parent, _, _)    => {
+                    if let Some(parent_idx) = parent {
+                        if parent_idx.idx() >= node_count {
+                            return Err(format!("Node {} refers to parent node {} which is out of range", node_idx, parent_idx.idx()));
+                        }
+                    }
+                }
+
+                RopeNode::Branch(branch)        => {
+                    if branch.left.idx() >= node_count {
+                        return Err(format!("Node {} refers to left node {} which is out of range", node_idx, branch.left.idx()));
+                    }
+
+                    if branch.right.idx() >= node_count {
+                        return Err(format!("Node {} refers to right node {} which is out of range", node_idx, branch.right.idx()));
+                    }
+
+                    if let Some(parent_idx) = branch.parent {
+                        if parent_idx.idx() >= node_count {
+                            return Err(format!("Node {} refers to parent node {} which is out of range", node_idx, parent_idx.idx()));
+                        }
+                    }
+                }
+
+                RopeNode::Empty                 => {}
+            }
+        }
+
+        // Compute the length of each node from its children (iteratively, so that a cyclic
+        // structure in the deserialized data is reported rather than overflowing the stack)
+        // and check that the stored length of each branch matches
+        let mut lengths     = vec![0usize; node_count];
+        let mut state       = vec![0u8; node_count];    // 0 = unvisited, 1 = in progress, 2 = complete
+        let mut stack       = vec![(self.root_node_idx.idx(), false)];
+
+        while let Some((node_idx, processed)) = stack.pop() {
+            if !processed {
+                // Check the state of the node before processing it
+                match state[node_idx] {
+                    2 => { continue; }
+                    1 => { return Err(format!("Node {} is part of a cycle in the node tree", node_idx)); }
+                    _ => {}
+                }
+
+                // Mark as in progress and queue the children to be processed first
+                state[node_idx] = 1;
+                stack.push((node_idx, true));
+
+                if let RopeNode::Branch(branch) = &self.nodes[node_idx] {
+                    stack.push((branch.right.idx(), false));
+                    stack.push((branch.left.idx(), false));
+                }
+            } else {
+                state[node_idx] = 2;
+
+                lengths[node_idx] = match &self.nodes[node_idx] {
+                    RopeNode::Empty              => 0,
+                    RopeNode::Leaf(_, cells, _)  => cells.len(),
+                    RopeNode::Branch(branch)     => {
+                        let left_len   = lengths[branch.left.idx()];
+                        let right_len  = lengths[branch.right.idx()];
+
+                        if branch.length != left_len + right_len {
+                            return Err(format!("Node {} has a branch length of {} but its children have a combined length of {}", node_idx, branch.length, left_len+right_len));
+                        }
+
+                        left_len + right_len
+                    }
+                }
+            }
+        }
+
+        Ok(())
     }
 }

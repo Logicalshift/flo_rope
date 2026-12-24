@@ -3,10 +3,14 @@ use super::branch::*;
 use std::mem;
 use std::sync::*;
 
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
+
 ///
 /// Describes a node index
 ///
 #[derive(Clone, Copy, PartialEq, Debug)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct RopeNodeIndex(pub usize);
 
 impl RopeNodeIndex {
@@ -26,6 +30,7 @@ impl Into<usize> for RopeNodeIndex {
 /// A node in a rope
 ///
 #[derive(Clone, PartialEq, Debug)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum RopeNode<Cell, Attribute> {
     /// An empty rope node
     Empty,
