@@ -50,6 +50,10 @@
 //! rebuilds the rope using its normal editing operations. `RopeNode`, `RopeBranch` and
 //! `RopeNodeIndex` also implement `Serialize` and `Deserialize` for working with the
 //! internal node representation directly.
+//!
+//! For ropes with `u8` cells (such as UTF-8 text), `Utf8RopeRef` and `Utf8RopeBuf` provide
+//! an adapter that writes each run's cells as a string where they form valid UTF-8, falling
+//! back to an array of bytes for runs that split a multi-byte codepoint.
 
 pub mod api;
 pub mod rope;

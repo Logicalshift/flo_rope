@@ -44,8 +44,9 @@ pub struct AttributedRope<Cell, Attribute> {
 
 impl<Cell, Attribute> AttributedRope<Cell, Attribute> 
 where   
-Cell:       Clone, 
-Attribute:  PartialEq+Clone+Default {
+    Cell:       Clone, 
+    Attribute:  PartialEq+Clone+Default,
+{
     ///
     /// Creates a new, empty rope
     ///
@@ -647,9 +648,10 @@ Attribute:  PartialEq+Clone+Default {
 }
 
 impl<Cell, Attribute> RopeMut for AttributedRope<Cell, Attribute> 
-where   
-Cell:       Clone, 
-Attribute:  PartialEq+Clone+Default {
+where
+    Cell:       Clone, 
+    Attribute:  PartialEq+Clone+Default,
+{
     ///
     /// Performs the specified editing action to this rope
     ///
@@ -799,28 +801,25 @@ Attribute:  PartialEq+Clone+Default {
 
 impl<Cell, Attribute> Default for AttributedRope<Cell, Attribute>
 where   
-Cell:       Clone, 
-Attribute:  PartialEq+Clone+Default {
+    Cell:       Clone, 
+    Attribute:  PartialEq+Clone+Default,
+{
     fn default() -> AttributedRope<Cell, Attribute> {
         Self::new()
     }
 }
 
 #[cfg(feature = "serde")]
-impl<Cell, Attribute> Serialize for AttributedRope<Cell, Attribute>
+impl<Cell, Attribute> AttributedRope<Cell, Attribute>
 where
-Cell:       Clone+Serialize,
-Attribute:  PartialEq+Clone+Default+Serialize {
+    Cell:       Clone,
+    Attribute:  PartialEq+Clone+Default,
+{
     ///
-    /// Serializes the rope as a list of attribute runs: `[ [ <attribute>, [ <cells> ] ], ... ]`.
-    /// Each run is a maximal range of cells that share the same attribute (as reported by
-    /// `read_attributes`), so this preserves the contents and attributes of the rope but
-    /// not its internal tree structure.
+    /// Collects the attribute runs that make up this rope: the maximal ranges of cells
+    /// sharing the same attribute, in order (as reported by `read_attributes`)
     ///
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-    S:      Serializer {
-        // Collect the attribute runs that make up this rope
+    pub (crate) fn attribute_runs(&self) -> Vec<(&Attribute, Vec<&Cell>)> {
         let mut runs = vec![];
         let mut pos  = 0;
 
@@ -832,29 +831,15 @@ Attribute:  PartialEq+Clone+Default+Serialize {
             pos = range.end;
         }
 
-        // Tuples serialize as arrays, so each run becomes [ <attribute>, [ <cells> ] ]
-        runs.serialize(serializer)
+        runs
     }
-}
 
-#[cfg(feature = "serde")]
-impl<'de, Cell, Attribute> Deserialize<'de> for AttributedRope<Cell, Attribute>
-where
-Cell:       Clone+Deserialize<'de>,
-Attribute:  PartialEq+Clone+Default+Deserialize<'de> {
     ///
-    /// Deserializes a rope from a list of attribute runs: `[ [ <attribute>, [ <cells> ] ], ... ]`.
-    /// The rope is rebuilt using its normal editing operations, so the result is always a
-    /// valid rope. The internal tree structure is not preserved: only the contents and
-    /// attributes of the rope are.
+    /// Builds a rope from a list of attribute runs by appending each run in turn using the
+    /// normal editing operations (empty runs contain no cells and are skipped), so the
+    /// result is always a valid rope
     ///
-    fn deserialize<D>(deserializer: D) -> Result<AttributedRope<Cell, Attribute>, D::Error>
-    where
-    D:      Deserializer<'de> {
-        let runs: Vec<(Attribute, Vec<Cell>)> = Vec::deserialize(deserializer)?;
-
-        // Rebuild the rope by appending each run in turn (empty runs contain no cells, so
-        // they don't affect the meaning of the rope and can be skipped)
+    pub (crate) fn from_attribute_runs(runs: Vec<(Attribute, Vec<Cell>)>) -> AttributedRope<Cell, Attribute> {
         let mut rope = AttributedRope::new();
 
         for (attributes, cells) in runs {
@@ -866,6 +851,47 @@ Attribute:  PartialEq+Clone+Default+Deserialize<'de> {
             rope.replace_attributes(start..start, cells, attributes);
         }
 
-        Ok(rope)
+        rope
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<Cell, Attribute> Serialize for AttributedRope<Cell, Attribute>
+where
+    Cell:       Clone+Serialize,
+    Attribute:  PartialEq+Clone+Default+Serialize,
+{
+    ///
+    /// Serializes the rope as a list of attribute runs: `[ [ <attribute>, [ <cells> ] ], ... ]`.
+    /// Each run is a maximal range of cells that share the same attribute (as reported by
+    /// `read_attributes`), so this preserves the contents and attributes of the rope but
+    /// not its internal tree structure.
+    ///
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+    S:      Serializer {
+        // Tuples serialize as arrays, so each run becomes [ <attribute>, [ <cells> ] ]
+        self.attribute_runs().serialize(serializer)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de, Cell, Attribute> Deserialize<'de> for AttributedRope<Cell, Attribute>
+where
+    Cell:       Clone+Deserialize<'de>,
+    Attribute:  PartialEq+Clone+Default+Deserialize<'de>,
+{
+    ///
+    /// Deserializes a rope from a list of attribute runs: `[ [ <attribute>, [ <cells> ] ], ... ]`.
+    /// The rope is rebuilt using its normal editing operations, so the result is always a
+    /// valid rope. The internal tree structure is not preserved: only the contents and
+    /// attributes of the rope are.
+    ///
+    fn deserialize<D>(deserializer: D) -> Result<AttributedRope<Cell, Attribute>, D::Error>
+    where
+    D:      Deserializer<'de> {
+        let runs: Vec<(Attribute, Vec<Cell>)> = Vec::deserialize(deserializer)?;
+
+        Ok(Self::from_attribute_runs(runs))
     }
 }

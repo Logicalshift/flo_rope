@@ -504,4 +504,82 @@ mod serde_tests {
         assert_eq!(serde_json::to_string(&rope).unwrap(), json,
             "serialized format drifted from the hard-coded fixture");
     }
+
+    // Tests for the Utf8RopeRef/Utf8RopeBuf adapters, which serialize the cells of u8-cell
+    // ropes as strings where they form valid UTF-8
+
+    #[test]
+    fn serde_utf8_adapter_serializes_valid_runs_as_strings() {
+        let mut rope = AttributedRope::<u8, i64>::new();
+        rope.replace(0..0, "hello".bytes());
+        rope.set_attributes(0..2, 7);
+
+        let json = serde_json::to_string(&Utf8RopeRef(&rope)).unwrap();
+        assert_eq!(json, r#"[[7,"he"],[0,"llo"]]"#);
+    }
+
+    #[test]
+    fn serde_utf8_adapter_falls_back_to_byte_arrays() {
+        // Setting attributes on byte 1 of "héllo" splits the 2-byte 'é' across runs, so
+        // those runs aren't valid UTF-8 on their own and must fall back to byte arrays
+        // (serializing them as strings would corrupt the data)
+        let mut rope = AttributedRope::<u8, i64>::new();
+        rope.replace(0..0, "héllo".bytes());
+        rope.set_attributes(1..2, 7);
+
+        let json = serde_json::to_string(&Utf8RopeRef(&rope)).unwrap();
+        assert_eq!(json, r#"[[0,"h"],[7,[195]],[0,[169,108,108,111]]]"#);
+    }
+
+    #[test]
+    fn serde_utf8_adapter_round_trip() {
+        // Mix of valid-UTF-8 runs (strings) and mid-codepoint runs (byte arrays)
+        let mut rope = AttributedRope::<u8, i64>::new();
+        rope.replace(0..0, "héllo wörld".bytes());
+        rope.set_attributes(1..2, 7);       // splits the 'é'
+        rope.set_attributes(8..10, 3);      // covers the whole 'ö'
+
+        let json = serde_json::to_string(&Utf8RopeRef(&rope)).unwrap();
+        let Utf8RopeBuf(deserialized) = serde_json::from_str::<Utf8RopeBuf<i64>>(&json).unwrap();
+
+        // Same contents and attributes (PartialEq compares meaning, not structure)
+        assert!(rope == deserialized);
+
+        // Re-serializing the rebuilt rope is stable
+        assert_eq!(serde_json::to_string(&Utf8RopeRef(&deserialized)).unwrap(), json);
+    }
+
+    #[test]
+    fn serde_utf8_adapter_deserializes_strings_and_arrays() {
+        // Hand-written input mixing string and byte-array cells
+        let json = r#"[[0,"h"],[7,[195]],[0,[169,108,108,111]]]"#;
+        let Utf8RopeBuf(rope) = serde_json::from_str::<Utf8RopeBuf<i64>>(json).unwrap();
+
+        assert!(rope.read_cells(0..rope.len()).cloned().collect::<Vec<_>>() == "héllo".bytes().collect::<Vec<_>>());
+        assert!(rope.read_attributes(0) == (&0, 0..1));
+        assert!(rope.read_attributes(1) == (&7, 1..2));
+        assert!(rope.read_attributes(2) == (&0, 2..6));
+    }
+
+    #[test]
+    fn serde_utf8_adapter_empty_rope() {
+        let rope = AttributedRope::<u8, i64>::new();
+        assert_eq!(serde_json::to_string(&Utf8RopeRef(&rope)).unwrap(), r#"[]"#);
+
+        let Utf8RopeBuf(deserialized) = serde_json::from_str::<Utf8RopeBuf<i64>>(r#"[]"#).unwrap();
+        assert!(deserialized.len() == 0);
+    }
+
+    #[test]
+    fn serde_utf8_adapter_buf_derefs_to_rope() {
+        // Utf8RopeBuf can be used as a rope directly via Deref/DerefMut
+        let mut buf = Utf8RopeBuf::from(AttributedRope::<u8, i64>::new());
+        buf.replace(0..0, "hello".bytes());
+
+        assert!(buf.len() == 5);
+        assert!(buf.to_string_lossy() == "hello");
+
+        let rope: AttributedRope<u8, i64> = buf.into_inner();
+        assert!(rope.len() == 5);
+    }
 }
