@@ -134,6 +134,9 @@ where
     /// Marks a region as changed for the next pull request
     ///
     fn mark_change(&mut self, original_range: Range<usize>, new_length: usize, attribute_change: bool) {
+        // The new cells replace the range [.., edit_end) in the updated rope
+        let edit_end    = original_range.end;
+
         // Find the existing change corresponding to the start of the range
         let (mut change_idx, mut diff)  = self.find_change(original_range.start);
         let mut remaining_range         = original_range;
@@ -182,6 +185,7 @@ where
                     break;
                 } else {
                     // Continue with the following range, by using all of the existing range
+                    let overlap_start       = remaining_range.start.max(change.new_range.start);
                     let used_length         = change.new_range.end - remaining_range.start;
                     remaining_range.start   += used_length;
 
@@ -189,20 +193,23 @@ where
                         // The new items all fit within this range, so keep it as is
                         remaining_length        -= used_length;
                     } else {
-                        // The new range is shorter than this range, so shrink it by that much
-                        let length_diff = change.new_range.len() - remaining_length;
-                        self.changes[change_idx].new_range.end    = self.changes[change_idx].new_range.start + remaining_length;
+                        // The new edit is shorter than the portion of this change that it replaces.
+                        // Work out how many of this change's cells the edit replaces and how many
+                        // new cells replace them, so we know how much the change needs to shrink
+                        let replaced_old_len    = edit_end.min(change.new_range.end) - overlap_start;
+                        let replacement_len     = remaining_length.min(replaced_old_len);
+                        let length_diff         = replaced_old_len - replacement_len;
+
+                        self.changes[change_idx].new_range.end -= length_diff;
 
                         for move_idx in (change_idx+1)..self.changes.len() {
                             self.changes[move_idx].new_range.start  = self.changes[move_idx].new_range.start - length_diff;
                             self.changes[move_idx].new_range.end    = self.changes[move_idx].new_range.end - length_diff;
                         }
 
-                        // The remaining range is moved by the same amount
+                        // The edit is fully consumed by this change
                         remaining_range.start   -= length_diff;
                         remaining_range.end     -= length_diff;
-
-                        // The entire length is consumed
                         remaining_length        = 0;
 
                         if remaining_range.start == remaining_range.end {
@@ -334,6 +341,30 @@ where
                 vec![]
             };
         }
+
+        // Merge adjacent changes that are contiguous in both the original and new rope when one
+        // of them has changed attributes. Attribute runs can span the boundary between two
+        // changes, so they must be treated as a single region when reading the attributes back
+        // (otherwise the run is split incorrectly). Merging is safe because the merged region is
+        // contiguous in both ropes, so replacing it as a whole has the same effect as replacing
+        // its parts.
+        let mut merged_changes: Vec<RopePendingChange> = vec![];
+        for change in pending_changes {
+            if let Some(last_change) = merged_changes.last_mut() {
+                if (last_change.changed_attributes || change.changed_attributes)
+                    && last_change.original_range.end == change.original_range.start
+                    && last_change.new_range.end == change.new_range.start
+                {
+                    last_change.original_range.end  = change.original_range.end;
+                    last_change.new_range.end       = change.new_range.end;
+                    last_change.changed_attributes  = last_change.changed_attributes || change.changed_attributes;
+                    continue;
+                }
+            }
+
+            merged_changes.push(change);
+        }
+        let pending_changes = merged_changes;
 
         // Create an iterator to return the actions for these changes
         // Changes are returned in reverse so these edits can be applied directly to another rope in the original state
@@ -867,5 +898,39 @@ mod test {
         assert!(rope.changes[0].original_range == (0..0));
         assert!(rope.changes[0].new_range == (0..5));
         assert!(rope.changes.len() == 1);
+    }
+
+    #[test]
+    fn shrink_end_of_initial_range() {
+        let mut rope = PullRope::from(AttributedRope::<u8, ()>::new(), || {});
+
+        // Insert 3 cells at the start of the rope
+        rope.mark_change(0..0, 3, false);
+        assert!(rope.changes[0].original_range == (0..0));
+        assert!(rope.changes[0].new_range == (0..3));
+
+        // Shrink the end of the insertion: the existing change should now cover the
+        // single replacement cell alongside the cells before it
+        rope.mark_change(1..3, 1, false);
+
+        assert!(rope.changes[0].original_range == (0..0));
+        assert!(rope.changes[0].new_range == (0..2));
+    }
+
+    #[test]
+    fn shrink_middle_of_initial_range() {
+        let mut rope = PullRope::from(AttributedRope::<u8, ()>::new(), || {});
+
+        // Insert 5 cells at the start of the rope
+        rope.mark_change(0..0, 5, false);
+        assert!(rope.changes[0].original_range == (0..0));
+        assert!(rope.changes[0].new_range == (0..5));
+
+        // Shrink a range in the middle of the insertion: the existing change should shrink by
+        // exactly the number of cells removed, keeping the cells after the replaced range
+        rope.mark_change(1..3, 1, false);
+
+        assert!(rope.changes[0].original_range == (0..0));
+        assert!(rope.changes[0].new_range == (0..4));
     }
 }
