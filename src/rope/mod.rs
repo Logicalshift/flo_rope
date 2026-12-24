@@ -8,5 +8,4 @@ mod attributed_rope_iterator;
 
 pub use self::utf8_rope::*;
 pub use self::attributed_rope::*;
-pub use self::attributed_rope::*;
 pub use self::attributed_rope_iterator::*;

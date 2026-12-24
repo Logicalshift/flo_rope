@@ -358,7 +358,7 @@ PullFn:     Fn() -> () {
     /// Reads the cell values for a range in this rope
     ///
     #[inline]
-    fn read_cells<'a>(&'a self, range: Range<usize>) -> Box<dyn 'a+Iterator<Item=&Self::Cell>> {
+    fn read_cells<'a>(&'a self, range: Range<usize>) -> Box<dyn 'a+Iterator<Item=&'a Self::Cell>> {
         self.rope.read_cells(range)
     }
 

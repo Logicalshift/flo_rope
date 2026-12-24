@@ -583,7 +583,7 @@ Attribute:  PartialEq+Clone+Default {
     ///
     /// Reads the cell values for a range in this rope
     ///
-    fn read_cells<'a>(&'a self, range: Range<usize>) -> Box<dyn 'a+Iterator<Item=&Self::Cell>> {
+    fn read_cells<'a>(&'a self, range: Range<usize>) -> Box<dyn 'a+Iterator<Item=&'a Self::Cell>> {
         Box::new(self.read_cells(range))
     }
 

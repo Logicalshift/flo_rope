@@ -18,7 +18,7 @@ pub trait Rope {
     ///
     /// Reads the cell values for a range in this rope
     ///
-    fn read_cells<'a>(&'a self, range: Range<usize>) -> Box<dyn 'a+Iterator<Item=&Self::Cell>>;
+    fn read_cells<'a>(&'a self, range: Range<usize>) -> Box<dyn 'a+Iterator<Item=&'a Self::Cell>>;
 
     ///
     /// Returns the attributes set at the specified location and their extent
