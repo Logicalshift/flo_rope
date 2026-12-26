@@ -59,8 +59,8 @@ where
     }
 
     ///
-    /// Creates a new pull rope from a base rope and a pull function, 'pre-charged' with the
-    /// current state of the rope
+    /// Creates a new pull rope from a base rope and a pull function, with the rope's current
+    /// content included in the first pull
     ///
     /// The first call to `pull_changes` will return the entire current state of the rope rather
     /// than changes from the last pull: this allows a consumer to build up a complete
@@ -68,7 +68,7 @@ where
     /// included in the state returned by that pull. The pull function is not called when the
     /// rope is created: the consumer is responsible for making the initial pull.
     ///
-    pub fn from_precharged(rope: BaseRope, pull_fn: PullFn) -> PullRope<BaseRope, PullFn> {
+    pub fn with_content(rope: BaseRope, pull_fn: PullFn) -> PullRope<BaseRope, PullFn> {
         // Set up as if the rope had just been created from empty and then filled with its entire
         // contents: queue the whole rope as a single insertion change
         let mut pull_rope = PullRope {

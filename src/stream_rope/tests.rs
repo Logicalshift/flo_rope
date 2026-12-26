@@ -77,8 +77,8 @@ fn notify_attribute_changes() {
 }
 
 #[test]
-fn pull_precharged_returns_full_state() {
-    let mut rope = PullRope::from_precharged(AttributedRope::<u8, ()>::from(vec![1, 2, 3]), || {});
+fn pull_with_content_returns_full_state() {
+    let mut rope = PullRope::with_content(AttributedRope::<u8, ()>::from(vec![1, 2, 3]), || {});
 
     let pulled = rope.pull_changes().collect::<Vec<_>>();
     assert!(pulled == vec![RopeAction::ReplaceAttributes(0..0, vec![1, 2, 3], ())]);
@@ -89,19 +89,19 @@ fn pull_precharged_returns_full_state() {
 }
 
 #[test]
-fn pull_precharged_empty_rope() {
-    let mut rope = PullRope::from_precharged(AttributedRope::<u8, ()>::new(), || {});
+fn pull_with_content_empty_rope() {
+    let mut rope = PullRope::with_content(AttributedRope::<u8, ()>::new(), || {});
 
     let pulled = rope.pull_changes().collect::<Vec<_>>();
     assert!(pulled == vec![]);
 }
 
 #[test]
-fn pull_precharged_with_multiple_attributes() {
+fn pull_with_content_with_multiple_attributes() {
     let mut source = AttributedRope::<u8, u8>::from(vec![1, 2, 3, 4]);
     source.set_attributes(2..4, 7);
 
-    let mut rope = PullRope::from_precharged(source, || {});
+    let mut rope = PullRope::with_content(source, || {});
 
     let pulled = rope.pull_changes().collect::<Vec<_>>();
     // The full state is returned as a series of insertions, working backwards from the end of the rope
@@ -112,8 +112,8 @@ fn pull_precharged_with_multiple_attributes() {
 }
 
 #[test]
-fn pull_precharged_after_replace_before_pull() {
-    let mut rope = PullRope::from_precharged(AttributedRope::<u8, ()>::from(vec![1, 2, 3]), || {});
+fn pull_with_content_after_replace_before_pull() {
+    let mut rope = PullRope::with_content(AttributedRope::<u8, ()>::from(vec![1, 2, 3]), || {});
 
     // Change the rope before the initial state has been pulled
     rope.replace(1..2, vec![9, 9]);
@@ -123,8 +123,8 @@ fn pull_precharged_after_replace_before_pull() {
 }
 
 #[test]
-fn pull_precharged_after_append_before_pull() {
-    let mut rope = PullRope::from_precharged(AttributedRope::<u8, ()>::from(vec![1, 2, 3]), || {});
+fn pull_with_content_after_append_before_pull() {
+    let mut rope = PullRope::with_content(AttributedRope::<u8, ()>::from(vec![1, 2, 3]), || {});
 
     // Append to the rope before the initial state has been pulled
     rope.replace(3..3, vec![4, 5]);
@@ -134,8 +134,8 @@ fn pull_precharged_after_append_before_pull() {
 }
 
 #[test]
-fn pull_precharged_after_multiple_changes_before_pull() {
-    let mut rope = PullRope::from_precharged(AttributedRope::<u8, ()>::from(vec![1, 2, 3, 4, 5]), || {});
+fn pull_with_content_after_multiple_changes_before_pull() {
+    let mut rope = PullRope::with_content(AttributedRope::<u8, ()>::from(vec![1, 2, 3, 4, 5]), || {});
 
     // Make several changes to the rope before the initial state has been pulled
     rope.replace(1..2, vec![8]);
@@ -147,9 +147,9 @@ fn pull_precharged_after_multiple_changes_before_pull() {
 }
 
 #[test]
-fn pull_precharged_after_attribute_change_before_pull() {
+fn pull_with_content_after_attribute_change_before_pull() {
     let source      = AttributedRope::<u8, u8>::from(vec![1, 2, 3, 4]);
-    let mut rope    = PullRope::from_precharged(source, || {});
+    let mut rope    = PullRope::with_content(source, || {});
 
     // Change the attributes of the rope before the initial state has been pulled
     rope.set_attributes(1..3, 5);
@@ -163,12 +163,12 @@ fn pull_precharged_after_attribute_change_before_pull() {
 }
 
 #[test]
-fn pull_precharged_actions_rebuild_rope() {
+fn pull_with_content_actions_rebuild_rope() {
     let mut source = AttributedRope::<u8, u8>::from(vec![1, 2, 3, 4, 5]);
     source.set_attributes(1..3, 9);
     source.replace(3..5, vec![7, 8, 9]);
 
-    let mut rope = PullRope::from_precharged(source, || {});
+    let mut rope = PullRope::with_content(source, || {});
 
     // Apply the pulled actions to an empty rope: the result should match the state of the source rope
     let mut target = AttributedRope::<u8, u8>::new();
@@ -187,8 +187,8 @@ fn pull_precharged_actions_rebuild_rope() {
 }
 
 #[test]
-fn pull_precharged_then_normal_pulls() {
-    let mut rope = PullRope::from_precharged(AttributedRope::<u8, ()>::from(vec![1, 2, 3]), || {});
+fn pull_with_content_then_normal_pulls() {
+    let mut rope = PullRope::with_content(AttributedRope::<u8, ()>::from(vec![1, 2, 3]), || {});
 
     // The first pull returns the full state of the rope
     let pulled = rope.pull_changes().collect::<Vec<_>>();
@@ -206,7 +206,7 @@ fn empty_rope_filled_then_attribute_change_pulls_correct_state() {
     let mut rope = PullRope::from(AttributedRope::<u8, u8>::new(), || {});
 
     // Fill an initially-empty rope with [1, 2, 3, 4, 5]: this creates the same pending change that
-    // a pre-charged PullRope is created with
+    // a PullRope created with content is created with
     rope.replace_attributes(0..0, vec![1, 2, 3, 4, 5], 0);
 
     // Edit the rope before the initial state has been pulled
@@ -240,7 +240,7 @@ fn empty_rope_filled_then_extend_past_end_pulls_correct_state() {
     let mut rope = PullRope::from(AttributedRope::<u8, ()>::new(), || {});
 
     // Fill an initially-empty rope with [1, 2, 3]: this creates the same pending change that a
-    // pre-charged PullRope is created with
+    // PullRope created with content is created with
     rope.replace(0..0, vec![1, 2, 3]);
 
     // Replace a range that extends beyond the end of the rope before the initial state is pulled
