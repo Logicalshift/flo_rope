@@ -1,6 +1,7 @@
 use crate::*;
 use crate::rope::*;
-use super::attributed_rope::{find_leaf_branch_visits, reset_find_leaf_branch_visits};
+use super::attributed_rope::*;
+use super::node::*;
 
 struct CloneCountedCell {
     value:              usize,
@@ -20,6 +21,15 @@ impl Clone for CloneCountedCell {
 
 std::thread_local! {
     static ATTRIBUTE_CLONE_COUNT: std::cell::Cell<usize> = std::cell::Cell::new(0);
+}
+
+fn assert_leaf_sizes<Cell, Attribute>(rope: &AttributedRope<Cell, Attribute>) {
+    for node in &rope.nodes {
+        if let RopeNode::Leaf(_, cells, _) = node {
+            assert!(cells.len() <= MAX_LEAF_LENGTH,
+                "Leaf contains {} cells, exceeding the maximum of {}", cells.len(), MAX_LEAF_LENGTH);
+        }
+    }
 }
 
 #[derive(Default, PartialEq)]
@@ -413,6 +423,92 @@ fn unequal_attribute_values() {
 }
 
 #[test]
+fn from_caps_leaf_sizes_at_boundaries() {
+    for cell_count in [0, 1, MAX_LEAF_LENGTH - 1, MAX_LEAF_LENGTH, MAX_LEAF_LENGTH + 1,
+                       MAX_LEAF_LENGTH * 2, MAX_LEAF_LENGTH * 2 + 1] {
+        let cells = (0..cell_count).collect::<Vec<_>>();
+        let rope  = AttributedRope::<_, ()>::from(cells.clone());
+
+        let expected_leaves = if cell_count == 0 { 1 } else { 1 + (cell_count - 1) / MAX_LEAF_LENGTH };
+        assert_eq!(rope.leaf_count(), expected_leaves, "Unexpected leaf count for {} cells", cell_count);
+        assert_leaf_sizes(&rope);
+        assert!(rope.read_cells(0..cell_count).cloned().collect::<Vec<_>>() == cells);
+    }
+}
+
+#[test]
+fn repeated_appends_cap_leaf_sizes() {
+    let cell_count = MAX_LEAF_LENGTH * 4 + 7;
+    let mut rope   = AttributedRope::<_, ()>::new();
+
+    for cell in 0..cell_count {
+        let pos = rope.len();
+        rope.replace(pos..pos, vec![cell]);
+    }
+
+    assert_leaf_sizes(&rope);
+    assert!(rope.leaf_count() > 1, "Appending should not leave one unbounded leaf");
+    assert!(rope.read_cells(0..cell_count).cloned().collect::<Vec<_>>() == (0..cell_count).collect::<Vec<_>>());
+}
+
+#[test]
+fn bulk_insert_caps_leaf_sizes_and_preserves_attributes() {
+    let inserted = (0..MAX_LEAF_LENGTH * 2 + 3).collect::<Vec<_>>();
+    let mut rope = AttributedRope::<_, i64>::from(vec![1, 2, 3, 4]);
+    rope.set_attributes(0..4, 5);
+
+    rope.replace(2..2, inserted.clone());
+
+    let mut expected = vec![1, 2];
+    expected.extend(inserted);
+    expected.extend(vec![3, 4]);
+
+    assert_leaf_sizes(&rope);
+    assert!(rope.read_cells(0..rope.len()).cloned().collect::<Vec<_>>() == expected);
+    assert!(rope.read_attributes(0) == (&5, 0..rope.len()));
+}
+
+#[test]
+fn bulk_replace_attributes_caps_leaf_sizes() {
+    let inserted = (0..MAX_LEAF_LENGTH * 2 + 3).collect::<Vec<_>>();
+    let mut rope = AttributedRope::<_, i64>::new();
+
+    rope.replace_attributes(0..0, inserted.clone(), 7);
+
+    assert_leaf_sizes(&rope);
+    assert!(rope.read_cells(0..rope.len()).cloned().collect::<Vec<_>>() == inserted);
+    assert!(rope.read_attributes(0) == (&7, 0..rope.len()));
+}
+
+#[test]
+fn joining_leaves_caps_the_result() {
+    let cells = (0..MAX_LEAF_LENGTH * 2).collect::<Vec<_>>();
+    let mut rope = AttributedRope::<_, ()>::from(cells.clone());
+    assert_eq!(rope.leaf_count(), 2);
+
+    rope.join_at(0);
+
+    assert_leaf_sizes(&rope);
+    assert!(rope.read_cells(0..rope.len()).cloned().collect::<Vec<_>>() == cells);
+}
+
+#[test]
+fn rebalance_caps_merged_attribute_runs() {
+    let cell_count = MAX_LEAF_LENGTH * 4 + 3;
+    let cells      = (0..cell_count).collect::<Vec<_>>();
+    let mut rope   = AttributedRope::<_, ()>::from(cells.clone());
+
+    rope.rebalance();
+
+    let expected_leaves = 1 + (cell_count - 1) / MAX_LEAF_LENGTH;
+    assert_eq!(rope.leaf_count(), expected_leaves);
+    assert!(rope.depth() <= 3, "Five capped leaves should form a tree of depth at most 3");
+    assert_leaf_sizes(&rope);
+    assert!(rope.read_cells(0..cell_count).cloned().collect::<Vec<_>>() == cells);
+    assert!(rope.read_attributes(0) == (&(), 0..cell_count));
+}
+
+#[test]
 fn rebalance_empty_rope() {
     let mut rope = AttributedRope::<u8, i64>::new();
 
@@ -656,8 +752,27 @@ fn rebalance_does_not_clone_cells() {
 }
 
 #[test]
+fn capping_and_rebalancing_do_not_clone_cells() {
+    let clone_count = std::rc::Rc::new(std::cell::Cell::new(0));
+    let cells = (0..MAX_LEAF_LENGTH * 2 + 1).map(|value| CloneCountedCell {
+        value,
+        clone_count:    std::rc::Rc::clone(&clone_count),
+    }).collect::<Vec<_>>();
+
+    let mut rope = AttributedRope::<_, usize>::from(cells);
+    assert!(clone_count.get() == 0, "Capping leaves cloned {} cells", clone_count.get());
+
+    rope.rebalance();
+
+    assert!(rope.read_cells(0..rope.len()).map(|cell| cell.value).collect::<Vec<_>>()
+        == (0..MAX_LEAF_LENGTH * 2 + 1).collect::<Vec<_>>());
+    assert!(clone_count.get() == 0,
+        "Capping and rebalancing cloned {} cells instead of moving them", clone_count.get());
+}
+
+#[test]
 fn rebalance_does_not_reclone_attributes_for_an_unchanged_run() {
-    let mut rope = AttributedRope::<u8, CloneCountedAttribute>::from(vec![1, 2, 3]);
+    let mut rope = AttributedRope::<u8, CloneCountedAttribute>::from(vec![1; MAX_LEAF_LENGTH * 2 + 1]);
     ATTRIBUTE_CLONE_COUNT.with(|count| count.set(0));
 
     rope.rebalance();
@@ -665,6 +780,84 @@ fn rebalance_does_not_reclone_attributes_for_an_unchanged_run() {
     let clone_count = ATTRIBUTE_CLONE_COUNT.with(|count| count.get());
     assert!(clone_count == 0,
         "Rebalancing cloned an unchanged attribute {} times instead of reusing its Arc", clone_count);
+}
+
+#[test]
+fn leaf_cap_random_edits_match_model() {
+    // Deterministic mixed edits compare both cells and attributes with a simple Vec model
+    let mut random = 0x4d595df4d0f33173u64;
+    let mut next_random = || {
+        random = random.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (random >> 32) as usize
+    };
+
+    let initial = (0..MAX_LEAF_LENGTH + 17).collect::<Vec<_>>();
+    let mut rope = AttributedRope::<_, usize>::from(initial.clone());
+    let mut model = initial.into_iter().map(|cell| (cell, 0usize)).collect::<Vec<_>>();
+
+    for step in 0..300 {
+        if model.len() > MAX_LEAF_LENGTH * 2 {
+            let start = next_random() % (model.len() - MAX_LEAF_LENGTH);
+            let end = model.len();
+            rope.replace(start..end, vec![]);
+            model.drain(start..end);
+        } else {
+            let start = next_random() % (model.len() + 1);
+            let end = start + next_random() % (model.len() - start + 1);
+            let action = next_random() % 4;
+
+            match action {
+                0 | 1 => {
+                    let cell_count = if step % 17 == 0 { MAX_LEAF_LENGTH + 5 } else { next_random() % 80 };
+                    let cells = (0..cell_count).map(|_| next_random()).collect::<Vec<_>>();
+                    let attribute = if action == 0 {
+                        if start < end {
+                            model[start].1
+                        } else if model.is_empty() {
+                            0
+                        } else if start == 0 {
+                            model[0].1
+                        } else {
+                            model[start - 1].1
+                        }
+                    } else {
+                        next_random() % 11
+                    };
+
+                    if action == 0 {
+                        rope.replace(start..end, cells.clone());
+                    } else {
+                        rope.replace_attributes(start..end, cells.clone(), attribute);
+                    }
+                    model.splice(start..end, cells.into_iter().map(|cell| (cell, attribute)));
+                }
+
+                2 => {
+                    let attribute = next_random() % 11;
+                    rope.set_attributes(start..end, attribute);
+                    for cell in &mut model[start..end] {
+                        cell.1 = attribute;
+                    }
+                }
+
+                _ => rope.rebalance(),
+            }
+        }
+
+        assert_leaf_sizes(&rope);
+        assert_eq!(rope.len(), model.len(), "Length differs at step {}", step);
+        assert!(rope.read_cells(0..rope.len()).cloned().collect::<Vec<_>>()
+            == model.iter().map(|cell| cell.0).collect::<Vec<_>>(), "Cells differ at step {}", step);
+
+        let mut pos = 0;
+        while pos < model.len() {
+            let (attribute, range) = rope.read_attributes(pos);
+            assert_eq!(*attribute, model[pos].1, "Attribute differs at step {}, position {}", step, pos);
+            assert!(model[pos..range.end].iter().all(|cell| cell.1 == model[pos].1),
+                "Attribute run differs at step {}, position {}", step, pos);
+            pos = range.end;
+        }
+    }
 }
 
 #[cfg(feature = "serde")]

@@ -22,6 +22,13 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 /// split in the event it doesn't always cover a whole cell.
 const SPLIT_LENGTH: usize = 32;
 
+/// The maximum number of cells stored in a leaf node
+///
+/// Keeping leaves bounded avoids large memmoves when editing near the end of a leaf. The bound is
+/// large enough to avoid excessive tree growth for append-heavy workloads, while still keeping
+/// individual leaf edits reasonably cheap.
+pub(super) const MAX_LEAF_LENGTH: usize = 4096;
+
 #[cfg(test)]
 std::thread_local! {
     /// Number of branch nodes visited by `find_leaf`, used to test algorithmic complexity
@@ -113,11 +120,16 @@ where
     /// Creates a rope from a list of cells
     ///
     pub fn from<NewCells: IntoIterator<Item=Cell>>(cells: NewCells) -> AttributedRope<Cell, Attribute> {
-        AttributedRope {
+        let mut rope = AttributedRope {
             nodes:          vec![RopeNode::Leaf(None, cells.into_iter().collect(), Arc::new(Attribute::default()))],
             root_node_idx:  RopeNodeIndex(0),
             free_nodes:     vec![]
-        }
+        };
+
+        let root_node_idx = rope.root_node_idx;
+        rope.cap_leaf_size(root_node_idx);
+
+        rope
     }
 
     ///
@@ -198,6 +210,109 @@ where
 
                 leaf_node_idx
             }
+        }
+    }
+
+    ///
+    /// Splits an oversized leaf into a balanced subtree of leaves no larger than `MAX_LEAF_LENGTH`
+    ///
+    /// The subtree keeps the original node index and parent, so the total length and all links
+    /// above it remain unchanged. Cells are moved into the new leaves without being cloned.
+    ///
+    fn cap_leaf_size(&mut self, leaf_node_idx: RopeNodeIndex) {
+        let leaf_len = match &self.nodes[leaf_node_idx.idx()] {
+            RopeNode::Leaf(_, cells, _) if cells.len() > MAX_LEAF_LENGTH => cells.len(),
+            _ => return,
+        };
+
+        // Take the leaf node (this leaves it empty while its replacement subtree is built)
+        let leaf_node = self.nodes[leaf_node_idx.idx()].take();
+
+        match leaf_node {
+            RopeNode::Leaf(parent, cells, attribute) => {
+                let chunk_count   = 1 + (leaf_len - 1) / MAX_LEAF_LENGTH;
+                let mut chunks    = Vec::with_capacity(chunk_count);
+                let mut cells     = cells.into_iter();
+
+                // Collect each chunk directly from the original vector. In particular, do not
+                // repeatedly split at MAX_LEAF_LENGTH: that would copy the remaining cells on
+                // every split and make a bulk insertion quadratic.
+                for chunk_idx in 0..chunk_count {
+                    let remaining_cells = leaf_len - chunk_idx * MAX_LEAF_LENGTH;
+                    let chunk_len       = remaining_cells.min(MAX_LEAF_LENGTH);
+                    chunks.push(cells.by_ref().take(chunk_len).collect::<Vec<_>>());
+                }
+
+                debug_assert!(cells.next().is_none());
+
+                let mut chunks = chunks.into_iter();
+                let length = self.store_balanced_leaf_chunks(
+                    &mut chunks,
+                    chunk_count,
+                    leaf_node_idx,
+                    parent,
+                    &attribute
+                );
+
+                debug_assert!(length == leaf_len);
+                debug_assert!(chunks.next().is_none());
+            }
+
+            leaf_node => {
+                debug_assert!(false, "Tried to cap a non-leaf node");
+                self.nodes[leaf_node_idx.idx()] = leaf_node;
+            }
+        }
+
+        self.verify_tree("Post leaf size cap");
+    }
+
+    ///
+    /// Stores a balanced subtree of leaf chunks at `node_idx`, returning its total cell count
+    ///
+    fn store_balanced_leaf_chunks(
+        &mut self,
+        chunks:      &mut std::vec::IntoIter<Vec<Cell>>,
+        chunk_count: usize,
+        node_idx:    RopeNodeIndex,
+        parent:      Option<RopeNodeIndex>,
+        attribute:   &Arc<Attribute>
+    ) -> usize {
+        assert!(chunk_count > 0, "Cannot build a leaf subtree with no chunks");
+
+        if chunk_count == 1 {
+            let cells  = chunks.next().unwrap();
+            let length = cells.len();
+
+            debug_assert!(length <= MAX_LEAF_LENGTH);
+            self.nodes[node_idx.idx()] = RopeNode::Leaf(parent, cells, Arc::clone(attribute));
+
+            length
+        } else {
+            let left_chunk_count  = chunk_count / 2;
+            let right_chunk_count = chunk_count - left_chunk_count;
+
+            // Reserve both child indices before recursing. Empty placeholders are always replaced
+            // before this operation finishes, and using store_new_node lets us recycle free nodes.
+            let left_idx  = self.store_new_node(RopeNode::Empty);
+            let right_idx = self.store_new_node(RopeNode::Empty);
+
+            let left_len = self.store_balanced_leaf_chunks(
+                chunks, left_chunk_count, left_idx, Some(node_idx), attribute
+            );
+            let right_len = self.store_balanced_leaf_chunks(
+                chunks, right_chunk_count, right_idx, Some(node_idx), attribute
+            );
+            let length = left_len + right_len;
+
+            self.nodes[node_idx.idx()] = RopeNode::Branch(RopeBranch {
+                left:   left_idx,
+                right:  right_idx,
+                length,
+                parent
+            });
+
+            length
         }
     }
 
@@ -360,7 +475,8 @@ where
                 self.free_nodes.push(parent_node_idx.idx());
 
                 // Join the text if the original leaf node is non-empty
-                if lhs_cells.len() > 0 {
+                let joined_cells = !lhs_cells.is_empty();
+                if joined_cells {
                     match &mut self.nodes[right_node_idx.idx()] {
                         RopeNode::Leaf(parent_idx, rhs_cells, _) => {
                             // The LHS cells are at the start of the new node, so swap them into the existing node
@@ -382,6 +498,11 @@ where
 
                 // Fix the grandparent node length
                 grandparent_node_idx.map(|grandparent_node_idx| self.correct_branch_length(grandparent_node_idx));
+
+                // Joining two bounded leaves can still exceed the limit, so cap the result too
+                if joined_cells {
+                    self.cap_leaf_size(right_node_idx);
+                }
             }
 
             leaf_node => {
@@ -568,6 +689,12 @@ where
             self.join_to_right(leaf_node_idx);
         }
 
+        // A replacement can add any number of cells to its target leaf. If the leaf was empty it
+        // may have been freed by join_to_right, so only cap it if it is still a leaf.
+        if matches!(&self.nodes[leaf_node_idx.idx()], RopeNode::Leaf(..)) {
+            self.cap_leaf_size(leaf_node_idx);
+        }
+
         self.verify_tree("Post replace leaf");
     }
 
@@ -594,11 +721,11 @@ where
     /// deleting at one end of the rope, for example, builds something closer to a linked list
     /// than a tree, which makes lookups slower. Calling this method reorganises the rope into a
     /// balanced binary tree, so that the depth of the tree is proportional to the logarithm of
-    /// the number of attribute runs it contains.
+    /// the number of leaves it contains.
     ///
     /// The contents of the rope are not changed: the sequence of cells and the attributes
     /// attached to them are preserved exactly. Neighbouring runs that share the same attributes
-    /// may be combined into a single leaf as a side-effect of rebuilding the tree.
+    /// may be combined as a side-effect of rebuilding the tree, subject to the maximum leaf size.
     ///
     /// Because this routine visits every cell in the rope, it is intended to be called manually,
     /// for example after performing a large batch of edits.
@@ -631,7 +758,8 @@ where
 
     ///
     /// Takes the non-empty leaves from a tree in order and combines adjacent leaves with matching
-    /// attributes. The cells and attribute Arcs are moved, not cloned.
+    /// attributes, splitting the result into leaves no larger than `MAX_LEAF_LENGTH`. Cells are moved,
+    /// not cloned, and the resulting chunks share their attribute Arcs.
     ///
     fn take_runs(nodes: &mut [RopeNode<Cell, Attribute>], root_node_idx: RopeNodeIndex) -> Vec<(Vec<Cell>, Arc<Attribute>)> {
         // An explicit stack avoids recursion on degenerate trees. Push right before left so the
@@ -656,8 +784,8 @@ where
             }
         }
 
-        // Work out the final run sizes before moving any cells. This lets each merged run allocate
-        // once, avoiding both repeated reallocations and cloning the cells.
+        // Work out the final attribute run sizes before moving any cells. This lets each output
+        // leaf allocate once, avoiding both repeated reallocations and cloning the cells.
         let mut run_sizes = vec![];
         let mut start     = 0;
 
@@ -674,21 +802,57 @@ where
             start = end;
         }
 
-        // Move each cell directly from its old leaf into its final run
+        // Move each cell directly from its old leaf into its final bounded leaf without cloning.
+        // A leaf that crosses a chunk boundary is drained only at the boundary.
         let mut leaves = leaves.into_iter();
-        let mut runs   = Vec::with_capacity(run_sizes.len());
+        let run_capacity = run_sizes.iter()
+            .map(|(_, cell_count)| 1 + (cell_count - 1) / MAX_LEAF_LENGTH)
+            .sum();
+        let mut runs = Vec::with_capacity(run_capacity);
 
         for (leaf_count, cell_count) in run_sizes {
-            let (mut first_cells, attributes) = leaves.next().unwrap();
-            let mut cells                     = Vec::with_capacity(cell_count);
-            cells.append(&mut first_cells);
+            let (mut remaining_cells, attributes) = leaves.next().unwrap();
+            let mut attributes                    = Some(attributes);
+            let mut leaves_remaining              = leaf_count - 1;
+            let chunk_count                       = 1 + (cell_count - 1) / MAX_LEAF_LENGTH;
 
-            for _ in 1..leaf_count {
-                let (mut leaf_cells, _) = leaves.next().unwrap();
-                cells.append(&mut leaf_cells);
+            for chunk_idx in 0..chunk_count {
+                let remaining_in_run = cell_count - chunk_idx * MAX_LEAF_LENGTH;
+                let chunk_len        = remaining_in_run.min(MAX_LEAF_LENGTH);
+                let mut cells        = Vec::with_capacity(chunk_len);
+
+                while cells.len() < chunk_len {
+                    let needed = chunk_len - cells.len();
+
+                    if remaining_cells.len() > needed {
+                        // Keep the unused tail in its original allocation for the next chunk
+                        cells.extend(remaining_cells.drain(..needed));
+                    } else {
+                        cells.append(&mut remaining_cells);
+
+                        if cells.len() < chunk_len {
+                            let (next_cells, _) = leaves.next().unwrap();
+                            debug_assert!(leaves_remaining > 0);
+                            leaves_remaining -= 1;
+                            remaining_cells = next_cells;
+                        }
+                    }
+                }
+
+                // Reuse the original Arc for the final chunk and only clone the Arc (not the
+                // attribute itself) when one run needs to be spread over multiple leaves.
+                let chunk_attributes = if chunk_idx + 1 == chunk_count {
+                    attributes.take().unwrap()
+                } else {
+                    Arc::clone(attributes.as_ref().unwrap())
+                };
+
+                runs.push((cells, chunk_attributes));
             }
 
-            runs.push((cells, attributes));
+            debug_assert!(remaining_cells.is_empty());
+            debug_assert!(leaves_remaining == 0);
+            debug_assert!(attributes.is_none());
         }
 
         debug_assert!(leaves.next().is_none());
