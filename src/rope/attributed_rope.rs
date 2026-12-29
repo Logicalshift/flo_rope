@@ -149,8 +149,10 @@ where
                 // Split the cells into two halves
                 let mut cells       = cells;
                 let right_cells     = cells.drain(split_index..cells.len()).collect::<Vec<_>>();
-                let left_cells      = cells;
+                let mut left_cells  = cells;
                 let length          = left_cells.len() + right_cells.len();
+
+                left_cells.shrink_to_fit();
 
                 // Generate the left and right nodes (the current leaf node will become the branch node)
                 let left_node       = RopeNode::Leaf(Some(leaf_node_idx), left_cells, attribute.clone());
