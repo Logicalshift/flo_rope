@@ -784,6 +784,15 @@ where
             }
         }
 
+        Self::combine_runs(leaves)
+    }
+
+    ///
+    /// Combines adjacent leaves with matching attributes and splits the result into leaves no
+    /// larger than `MAX_LEAF_LENGTH`. Cells are moved without cloning, and chunks of a split run
+    /// share their attribute Arc.
+    ///
+    fn combine_runs(leaves: Vec<(Vec<Cell>, Arc<Attribute>)>) -> Vec<(Vec<Cell>, Arc<Attribute>)> {
         // Work out the final attribute run sizes before moving any cells. This lets each output
         // leaf allocate once, avoiding both repeated reallocations and cloning the cells.
         let mut run_sizes = vec![];
@@ -1211,22 +1220,39 @@ where
     }
 
     ///
-    /// Builds a rope from a list of attribute runs by appending each run in turn using the
-    /// normal editing operations (empty runs contain no cells and are skipped), so the
-    /// result is always a valid rope
+    /// Builds a rope from a list of attribute runs directly as a balanced tree. Empty runs are
+    /// skipped, adjacent runs with matching attributes are combined, and leaves are capped at
+    /// `MAX_LEAF_LENGTH`.
     ///
     pub (crate) fn from_attribute_runs(runs: Vec<(Attribute, Vec<Cell>)>) -> AttributedRope<Cell, Attribute> {
-        let mut rope = AttributedRope::new();
+        let leaves = runs.into_iter()
+            .filter(|(_, cells)| !cells.is_empty())
+            .map(|(attributes, cells)| (cells, Arc::new(attributes)))
+            .collect::<Vec<_>>();
+        let runs       = Self::combine_runs(leaves);
+        let run_count  = runs.len();
+        let mut runs   = runs.into_iter();
 
-        for (attributes, cells) in runs {
-            if cells.is_empty() {
-                continue;
-            }
+        // A tree with n leaves has n-1 branch nodes. Empty ropes have one empty leaf instead.
+        let node_capacity = if run_count == 0 { 1 } else { run_count.saturating_mul(2) - 1 };
+        let mut nodes     = Vec::with_capacity(node_capacity);
 
-            let start = rope.len();
-            rope.replace_attributes(start..start, cells, attributes);
-        }
+        let root_node_idx = if run_count == 0 {
+            nodes.push(RopeNode::Leaf(None, vec![], Arc::new(Attribute::default())));
+            RopeNodeIndex(0)
+        } else {
+            Self::build_balanced_tree(&mut runs, run_count, &mut nodes)
+        };
 
+        debug_assert!(runs.next().is_none());
+
+        let rope = AttributedRope {
+            nodes,
+            root_node_idx,
+            free_nodes:     vec![]
+        };
+
+        rope.verify_tree("post from_attribute_runs");
         rope
     }
 }
@@ -1259,9 +1285,8 @@ where
 {
     ///
     /// Deserializes a rope from a list of attribute runs: `[ [ <attribute>, [ <cells> ] ], ... ]`.
-    /// The rope is rebuilt using its normal editing operations, so the result is always a
-    /// valid rope. The internal tree structure is not preserved: only the contents and
-    /// attributes of the rope are.
+    /// The rope is rebuilt directly as a balanced tree. The original internal tree structure is
+    /// not preserved: only the contents and attributes of the rope are.
     ///
     fn deserialize<D>(deserializer: D) -> Result<AttributedRope<Cell, Attribute>, D::Error>
     where

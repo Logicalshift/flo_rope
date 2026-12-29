@@ -47,7 +47,7 @@
 //! Ropes are serialized as a list of attribute runs — `[ [ <attribute>, [ <cells> ] ], ... ]` —
 //! where each run is a maximal range of cells sharing the same attribute. This preserves the
 //! contents and attributes of the rope but not its internal tree structure: deserializing
-//! rebuilds the rope using its normal editing operations. `RopeNode`, `RopeBranch` and
+//! rebuilds the rope directly as a balanced tree. `RopeNode`, `RopeBranch` and
 //! `RopeNodeIndex` also implement `Serialize` and `Deserialize` for working with the
 //! internal node representation directly.
 //!

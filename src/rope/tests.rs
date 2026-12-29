@@ -877,6 +877,76 @@ mod serde_tests {
     }
 
     #[test]
+    fn serde_deserializes_many_runs_into_a_balanced_tree() {
+        const RUN_COUNT: usize = 1024;
+
+        let runs = (0..RUN_COUNT)
+            .map(|value| (value, vec![value]))
+            .collect::<Vec<_>>();
+        let json = serde_json::to_string(&runs).unwrap();
+
+        reset_find_leaf_branch_visits();
+        let rope: AttributedRope<usize, usize> = serde_json::from_str(&json).unwrap();
+
+        // Construction should not descend through a successively deeper tree for every run
+        assert!(find_leaf_branch_visits() == 0);
+        assert!(rope.leaf_count() == RUN_COUNT);
+
+        let max_depth = (usize::BITS - (RUN_COUNT - 1).leading_zeros()) as usize;
+        assert!(rope.depth() <= max_depth,
+            "Deserialized rope is too deep: {} (maximum {})", rope.depth(), max_depth);
+
+        assert!(rope.read_cells(0..RUN_COUNT).cloned().collect::<Vec<_>>()
+            == (0..RUN_COUNT).collect::<Vec<_>>());
+        for cell in 0..RUN_COUNT {
+            assert!(rope.read_attributes(cell) == (&cell, cell..(cell+1)));
+        }
+    }
+
+    #[test]
+    fn from_attribute_runs_skips_empty_runs() {
+        let empty = AttributedRope::<u8, i64>::from_attribute_runs(vec![
+            (1, vec![]),
+            (2, vec![]),
+        ]);
+
+        assert!(empty.len() == 0);
+        assert!(empty.leaf_count() == 1);
+        assert!(empty.depth() == 0);
+        assert!(empty.read_attributes(0) == (&0, 0..0));
+
+        let rope = AttributedRope::<u8, i64>::from_attribute_runs(vec![
+            (7, vec![]),
+            (1, vec![1, 2]),
+            (8, vec![]),
+            (2, vec![3]),
+            (9, vec![]),
+        ]);
+
+        assert!(rope.read_cells(0..rope.len()).cloned().collect::<Vec<_>>() == vec![1, 2, 3]);
+        assert!(rope.read_attributes(0) == (&1, 0..2));
+        assert!(rope.read_attributes(2) == (&2, 2..3));
+        assert!(rope.leaf_count() == 2);
+    }
+
+    #[test]
+    fn from_attribute_runs_combines_and_caps_large_runs() {
+        let cell_count = MAX_LEAF_LENGTH * 2 + 1;
+        let rope = AttributedRope::<usize, usize>::from_attribute_runs(vec![
+            (7, (0..MAX_LEAF_LENGTH).collect()),
+            (7, (MAX_LEAF_LENGTH..cell_count).collect()),
+            (8, vec![cell_count]),
+        ]);
+
+        assert_leaf_sizes(&rope);
+        assert!(rope.leaf_count() == 4);
+        assert!(rope.read_cells(0..rope.len()).cloned().collect::<Vec<_>>()
+            == (0..=cell_count).collect::<Vec<_>>());
+        assert!(rope.read_attributes(0) == (&7, 0..cell_count));
+        assert!(rope.read_attributes(cell_count) == (&8, cell_count..(cell_count+1)));
+    }
+
+    #[test]
     fn serde_round_trip_single_node() {
         let rope = AttributedRope::<_, ()>::from(vec![1, 2, 3, 4, 5]);
 
