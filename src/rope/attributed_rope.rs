@@ -22,6 +22,22 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 /// split in the event it doesn't always cover a whole cell.
 const SPLIT_LENGTH: usize = 32;
 
+#[cfg(test)]
+std::thread_local! {
+    /// Number of branch nodes visited by `find_leaf`, used to test algorithmic complexity
+    static FIND_LEAF_BRANCH_VISITS: std::cell::Cell<usize> = std::cell::Cell::new(0);
+}
+
+#[cfg(test)]
+pub(super) fn reset_find_leaf_branch_visits() {
+    FIND_LEAF_BRANCH_VISITS.with(|visits| visits.set(0));
+}
+
+#[cfg(test)]
+pub(super) fn find_leaf_branch_visits() -> usize {
+    FIND_LEAF_BRANCH_VISITS.with(|visits| visits.get())
+}
+
 ///
 /// The attributed rope struct provides the simplest implementation of a generic rope with attributes.
 ///
@@ -437,6 +453,9 @@ where
         // Hunt for the leaf node that will contain this index
         // For the purposes of this search, the last node contains all following indexes
         while let RopeNode::Branch(branch) = &self.nodes[current_node.idx()] {
+            #[cfg(test)]
+            FIND_LEAF_BRANCH_VISITS.with(|visits| visits.set(visits.get() + 1));
+
             // Get the left and right-hand nodes
             let left_idx    = branch.left;
             let right_idx   = branch.right;
@@ -566,6 +585,192 @@ where
             node_offset:        range.start-node_offset,
             remaining_cells:    range.end-range.start
         }
+    }
+
+    ///
+    /// Rebuilds the tree of this rope so that it is balanced
+    ///
+    /// Editing a rope can leave its tree in a very unbalanced state: repeatedly inserting or
+    /// deleting at one end of the rope, for example, builds something closer to a linked list
+    /// than a tree, which makes lookups slower. Calling this method reorganises the rope into a
+    /// balanced binary tree, so that the depth of the tree is proportional to the logarithm of
+    /// the number of attribute runs it contains.
+    ///
+    /// The contents of the rope are not changed: the sequence of cells and the attributes
+    /// attached to them are preserved exactly. Neighbouring runs that share the same attributes
+    /// may be combined into a single leaf as a side-effect of rebuilding the tree.
+    ///
+    /// Because this routine visits every cell in the rope, it is intended to be called manually,
+    /// for example after performing a large batch of edits.
+    ///
+    pub fn rebalance(&mut self) {
+        // Take the old nodes so the cells and attribute Arcs can be moved into the new tree
+        let mut old_nodes   = mem::take(&mut self.nodes);
+        let runs            = Self::take_runs(&mut old_nodes, self.root_node_idx);
+        let run_count       = runs.len();
+
+        // Rebuild the nodes as a balanced tree
+        let mut nodes = vec![];
+
+        let root_node_idx = if run_count == 0 {
+            // Empty ropes are represented by a single empty leaf node with the default attributes
+            nodes.push(RopeNode::Leaf(None, vec![], Arc::new(Attribute::default())));
+            RopeNodeIndex(0)
+        } else {
+            let mut runs = runs.into_iter();
+            Self::build_balanced_tree(&mut runs, run_count, &mut nodes)
+        };
+
+        // Replace the tree, discarding all of the old nodes
+        self.nodes          = nodes;
+        self.root_node_idx  = root_node_idx;
+        self.free_nodes     = vec![];
+
+        self.verify_tree("post-rebalance");
+    }
+
+    ///
+    /// Takes the non-empty leaves from a tree in order and combines adjacent leaves with matching
+    /// attributes. The cells and attribute Arcs are moved, not cloned.
+    ///
+    fn take_runs(nodes: &mut [RopeNode<Cell, Attribute>], root_node_idx: RopeNodeIndex) -> Vec<(Vec<Cell>, Arc<Attribute>)> {
+        // An explicit stack avoids recursion on degenerate trees. Push right before left so the
+        // leaves are taken in rope order.
+        let mut leaves  = vec![];
+        let mut pending = vec![root_node_idx];
+
+        while let Some(node_idx) = pending.pop() {
+            match nodes[node_idx.idx()].take() {
+                RopeNode::Leaf(_, cells, attributes) => {
+                    if !cells.is_empty() {
+                        leaves.push((cells, attributes));
+                    }
+                }
+
+                RopeNode::Branch(branch) => {
+                    pending.push(branch.right);
+                    pending.push(branch.left);
+                }
+
+                RopeNode::Empty => {}
+            }
+        }
+
+        // Work out the final run sizes before moving any cells. This lets each merged run allocate
+        // once, avoiding both repeated reallocations and cloning the cells.
+        let mut run_sizes = vec![];
+        let mut start     = 0;
+
+        while start < leaves.len() {
+            let mut end        = start + 1;
+            let mut cell_count = leaves[start].0.len();
+
+            while end < leaves.len() && leaves[end].1.as_ref() == leaves[start].1.as_ref() {
+                cell_count += leaves[end].0.len();
+                end        += 1;
+            }
+
+            run_sizes.push((end-start, cell_count));
+            start = end;
+        }
+
+        // Move each cell directly from its old leaf into its final run
+        let mut leaves = leaves.into_iter();
+        let mut runs   = Vec::with_capacity(run_sizes.len());
+
+        for (leaf_count, cell_count) in run_sizes {
+            let (mut first_cells, attributes) = leaves.next().unwrap();
+            let mut cells                     = Vec::with_capacity(cell_count);
+            cells.append(&mut first_cells);
+
+            for _ in 1..leaf_count {
+                let (mut leaf_cells, _) = leaves.next().unwrap();
+                cells.append(&mut leaf_cells);
+            }
+
+            runs.push((cells, attributes));
+        }
+
+        debug_assert!(leaves.next().is_none());
+        runs
+    }
+
+    ///
+    /// Builds a balanced tree by consuming (cells, attributes) runs in order, appending the nodes
+    /// to `nodes` and returning the index of the root of the resulting tree
+    ///
+    fn build_balanced_tree(runs: &mut std::vec::IntoIter<(Vec<Cell>, Arc<Attribute>)>, run_count: usize, nodes: &mut Vec<RopeNode<Cell, Attribute>>) -> RopeNodeIndex {
+        assert!(run_count > 0, "Cannot build a balanced tree with no runs");
+
+        if run_count == 1 {
+            // The final node is a leaf
+            let (cells, attributes) = runs.next().unwrap();
+
+            nodes.push(RopeNode::Leaf(None, cells, attributes));
+            RopeNodeIndex(nodes.len()-1)
+        } else {
+            // Build the left and right subtrees from consecutive halves of the runs
+            let left_run_count  = run_count/2;
+            let right_run_count = run_count-left_run_count;
+            let left_idx        = Self::build_balanced_tree(runs, left_run_count, nodes);
+            let right_idx       = Self::build_balanced_tree(runs, right_run_count, nodes);
+
+            // Combine the two subtrees into a branch
+            let length = nodes[left_idx.idx()].len() + nodes[right_idx.idx()].len();
+
+            nodes.push(RopeNode::Branch(RopeBranch {
+                left:   left_idx,
+                right:  right_idx,
+                length: length,
+                parent: None
+            }));
+
+            let branch_idx = RopeNodeIndex(nodes.len()-1);
+
+            // The children of the new branch now have this node as their parent
+            Self::set_node_parent(nodes, left_idx, branch_idx);
+            Self::set_node_parent(nodes, right_idx, branch_idx);
+
+            branch_idx
+        }
+    }
+
+    ///
+    /// Updates the parent of a node in a list of nodes
+    ///
+    fn set_node_parent(nodes: &mut [RopeNode<Cell, Attribute>], node_idx: RopeNodeIndex, parent: RopeNodeIndex) {
+        match &mut nodes[node_idx.idx()] {
+            RopeNode::Leaf(parent_idx, _, _)    => { *parent_idx = Some(parent); }
+            RopeNode::Branch(branch)            => { branch.parent = Some(parent); }
+            RopeNode::Empty                     => { debug_assert!(false, "Cannot set the parent of an empty node"); }
+        }
+    }
+
+    ///
+    /// Returns the depth of the tree (the number of branches on the longest path from the root to a leaf)
+    ///
+    #[cfg(test)]
+    pub (super) fn depth(&self) -> usize {
+        self.depth_of_node(self.root_node_idx)
+    }
+
+    ///
+    /// Returns the depth of the subtree rooted at a particular node
+    ///
+    #[cfg(test)]
+    fn depth_of_node(&self, node_idx: RopeNodeIndex) -> usize {
+        match &self.nodes[node_idx.idx()] {
+            RopeNode::Branch(branch)    => 1 + self.depth_of_node(branch.left).max(self.depth_of_node(branch.right)),
+            _                           => 0
+        }
+    }
+
+    ///
+    /// Returns the number of leaf nodes in the tree
+    ///
+    #[cfg(test)]
+    pub (super) fn leaf_count(&self) -> usize {
+        self.nodes.iter().filter(|node| matches!(node, RopeNode::Leaf(..))).count()
     }
 }
 
