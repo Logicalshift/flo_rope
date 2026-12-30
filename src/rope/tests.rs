@@ -860,6 +860,61 @@ fn leaf_cap_random_edits_match_model() {
     }
 }
 
+///
+/// Applies some edits to a rope between two pulls, then checks that the pulled changes have the same
+/// effect when they're applied to a copy of the original rope
+///
+fn assert_pull_reproduces_edits(original: AttributedRope<u8, u8>, edits: Vec<RopeAction<u8, u8>>) {
+    let mut target  = original.clone();
+    let mut rope    = PullRope::from(original, || {});
+
+    edits.into_iter().for_each(|action| rope.edit(action));
+
+    let pulled = rope.pull_changes().collect::<Vec<_>>();
+    pulled.iter().cloned().for_each(|action| target.edit(action));
+
+    assert_eq!(target.read_cells(0..target.len()).collect::<Vec<_>>(), rope.read_cells(0..rope.len()).collect::<Vec<_>>(),
+        "Cells differ after applying {:?}", pulled);
+    assert_eq!((0..target.len()).map(|pos| *target.read_attributes(pos).0).collect::<Vec<_>>(),
+        (0..rope.len()).map(|pos| *rope.read_attributes(pos).0).collect::<Vec<_>>(),
+        "Attributes differ after applying {:?}", pulled);
+}
+
+#[test]
+fn pull_attribute_change_before_an_existing_change() {
+    // The second edit is in the gap before the first one, and must still be sent with its attributes
+    assert_pull_reproduces_edits(AttributedRope::from(vec![1, 2, 3, 4, 5, 6]), vec![
+        RopeAction::SetAttributes(3..5, 2),
+        RopeAction::ReplaceAttributes(0..0, vec![9], 3),
+    ]);
+}
+
+#[test]
+fn pull_replacement_overlapping_an_existing_change_across_attributes() {
+    let mut original = AttributedRope::from(vec![1, 2, 3, 4, 5, 6]);
+    original.set_attributes(2..4, 1);
+
+    // All the cells in the second edit inherit the attributes from cell 3, including the one that
+    // was already changed by the first edit
+    assert_pull_reproduces_edits(original, vec![
+        RopeAction::Replace(4..5, vec![9]),
+        RopeAction::Replace(3..5, vec![7, 8]),
+    ]);
+}
+
+#[test]
+fn pull_attribute_change_across_capped_leaves_is_a_single_action() {
+    // Long enough that the rope has to store the run in several leaves
+    const CELL_COUNT: usize = 20_000;
+
+    let mut rope = PullRope::from(AttributedRope::<u8, u8>::from(vec![1; CELL_COUNT]), || {});
+    rope.set_attributes(0..CELL_COUNT, 2);
+
+    let pulled = rope.pull_changes().collect::<Vec<_>>();
+    assert_eq!(pulled.len(), 1, "Expected one action for a single run of attributes");
+    assert!(pulled == vec![RopeAction::ReplaceAttributes(0..CELL_COUNT, vec![1; CELL_COUNT], 2)]);
+}
+
 #[cfg(feature = "serde")]
 mod serde_tests {
     use super::*;
