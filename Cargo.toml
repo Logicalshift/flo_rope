@@ -11,6 +11,9 @@ edition         = "2021"
 
 keywords        = [ "rope", "text" ]
 
+[lib]
+bench           = false
+
 [dependencies]
 serde          = { version = "1.0", features = ["derive", "rc"], optional = true }
 
@@ -18,4 +21,13 @@ serde          = { version = "1.0", features = ["derive", "rc"], optional = true
 serde          = ["dep:serde"]
 
 [dev-dependencies]
+criterion      = "0.5"
 serde_json     = "1.0"
+
+[[bench]]
+name           = "attributed_rope"
+harness        = false
+
+[[bench]]
+name           = "rope_memory"
+harness        = false
