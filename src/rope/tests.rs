@@ -484,12 +484,15 @@ fn repeated_appends_cap_leaf_sizes() {
 }
 
 #[test]
-fn bulk_insert_caps_leaf_sizes_and_preserves_attributes() {
+fn bulk_insert_links_balanced_subtree_and_preserves_attributes() {
     let inserted = (0..MAX_LEAF_LENGTH * 2 + 3).collect::<Vec<_>>();
     let mut rope = AttributedRope::<_, i64>::from(vec![1, 2, 3, 4]);
     rope.set_attributes(0..4, 5);
 
+    reset_cap_leaf_size_calls();
     rope.replace(2..2, inserted.clone());
+
+    assert_eq!(cap_leaf_size_calls(), 0, "Large insertion used the oversized-leaf capping path");
 
     let mut expected = vec![1, 2];
     expected.extend(inserted);
@@ -501,15 +504,50 @@ fn bulk_insert_caps_leaf_sizes_and_preserves_attributes() {
 }
 
 #[test]
-fn bulk_replace_attributes_caps_leaf_sizes() {
+fn bulk_replace_attributes_links_balanced_subtree() {
     let inserted = (0..MAX_LEAF_LENGTH * 2 + 3).collect::<Vec<_>>();
     let mut rope = AttributedRope::<_, i64>::new();
 
+    reset_cap_leaf_size_calls();
     rope.replace_attributes(0..0, inserted.clone(), 7);
+
+    assert_eq!(cap_leaf_size_calls(), 0, "Large attributed insertion used the oversized-leaf capping path");
 
     assert_leaf_sizes(&rope);
     assert!(rope.read_cells(0..rope.len()).cloned().collect::<Vec<_>>() == inserted);
     assert!(rope.read_attributes(0) == (&7, 0..rope.len()));
+}
+
+#[test]
+fn bulk_insert_into_empty_rope_builds_a_balanced_subtree() {
+    let inserted = (0..MAX_LEAF_LENGTH * 2).collect::<Vec<_>>();
+    let mut rope = AttributedRope::<_, ()>::new();
+
+    reset_cap_leaf_size_calls();
+    rope.replace(0..0, inserted.clone());
+
+    assert_eq!(cap_leaf_size_calls(), 0);
+    assert_eq!(rope.leaf_count(), 2);
+    assert_eq!(rope.depth(), 1);
+    assert_leaf_sizes(&rope);
+    assert!(rope.read_cells(0..rope.len()).cloned().collect::<Vec<_>>() == inserted);
+}
+
+#[test]
+fn large_insert_with_unknown_size_hint_preserves_contents() {
+    let inserted = (0..MAX_LEAF_LENGTH * 2 + 3).collect::<Vec<_>>();
+    let mut rope = AttributedRope::<_, ()>::from(vec![1, 2, 3, 4]);
+    let mut values = inserted.clone().into_iter();
+    let unknown_size = std::iter::from_fn(move || values.next());
+
+    rope.replace(2..2, unknown_size);
+
+    let mut expected = vec![1, 2];
+    expected.extend(inserted);
+    expected.extend(vec![3, 4]);
+
+    assert_leaf_sizes(&rope);
+    assert!(rope.read_cells(0..rope.len()).cloned().collect::<Vec<_>>() == expected);
 }
 
 #[test]

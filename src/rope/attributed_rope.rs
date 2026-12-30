@@ -33,6 +33,8 @@ pub(super) const MAX_LEAF_LENGTH: usize = 4096;
 std::thread_local! {
     /// Number of branch nodes visited by `find_leaf`, used to test algorithmic complexity
     static FIND_LEAF_BRANCH_VISITS: std::cell::Cell<usize> = std::cell::Cell::new(0);
+    /// Number of calls to `cap_leaf_size`, used to test the large-insertion fast path
+    static CAP_LEAF_SIZE_CALLS: std::cell::Cell<usize> = std::cell::Cell::new(0);
 }
 
 #[cfg(test)]
@@ -43,6 +45,16 @@ pub(super) fn reset_find_leaf_branch_visits() {
 #[cfg(test)]
 pub(super) fn find_leaf_branch_visits() -> usize {
     FIND_LEAF_BRANCH_VISITS.with(|visits| visits.get())
+}
+
+#[cfg(test)]
+pub(super) fn reset_cap_leaf_size_calls() {
+    CAP_LEAF_SIZE_CALLS.with(|calls| calls.set(0));
+}
+
+#[cfg(test)]
+pub(super) fn cap_leaf_size_calls() -> usize {
+    CAP_LEAF_SIZE_CALLS.with(|calls| calls.get())
 }
 
 ///
@@ -220,6 +232,9 @@ where
     /// above it remain unchanged. Cells are moved into the new leaves without being cloned.
     ///
     fn cap_leaf_size(&mut self, leaf_node_idx: RopeNodeIndex) {
+        #[cfg(test)]
+        CAP_LEAF_SIZE_CALLS.with(|calls| calls.set(calls.get() + 1));
+
         let leaf_len = match &self.nodes[leaf_node_idx.idx()] {
             RopeNode::Leaf(_, cells, _) if cells.len() > MAX_LEAF_LENGTH => cells.len(),
             _ => return,
@@ -357,6 +372,92 @@ where
                 }
             }
         }
+    }
+
+    ///
+    /// Inserts cells at a leaf position as a balanced subtree of bounded leaves
+    ///
+    /// The input is chunked directly into its final leaf allocations, avoiding an oversized
+    /// intermediate leaf and the subsequent copy performed by `cap_leaf_size`.
+    ///
+    fn insert_balanced_subtree<NewCells: Iterator<Item=Cell>>(&mut self, leaf_node_idx: RopeNodeIndex, leaf_pos: usize, new_cells: NewCells) {
+        let min_chunk_count = 1 + new_cells.size_hint().0.saturating_sub(1) / MAX_LEAF_LENGTH;
+        let mut chunks      = Vec::with_capacity(min_chunk_count);
+        let mut new_cells   = new_cells;
+
+        // Move each cell directly into its final bounded leaf. An exact multiple of the leaf
+        // size produces one final empty read, but no empty chunk.
+        loop {
+            let chunk     = new_cells.by_ref().take(MAX_LEAF_LENGTH).collect::<Vec<_>>();
+            let chunk_len = chunk.len();
+
+            if chunk_len == 0 {
+                break;
+            }
+
+            chunks.push(chunk);
+            if chunk_len < MAX_LEAF_LENGTH {
+                break;
+            }
+        }
+
+        if chunks.is_empty() {
+            return;
+        }
+
+        let chunk_count = chunks.len();
+
+        // Release the input iterator before allocating tree nodes. For vector-backed iterators
+        // this also releases the original input allocation before the subtree is linked.
+        drop(new_cells);
+
+        // Reuse an existing empty leaf when possible. Otherwise, split the target leaf and link
+        // a new empty leaf at the insertion point. Both cases preserve the surrounding order.
+        let leaf_len     = self.nodes[leaf_node_idx.idx()].len();
+        let split_index  = leaf_pos.min(leaf_len);
+        let insert_node_idx = if leaf_len == 0 {
+            leaf_node_idx
+        } else {
+            self.insert_blank_node(leaf_node_idx, split_index)
+        };
+
+        let (parent, attribute) = match &self.nodes[insert_node_idx.idx()] {
+            RopeNode::Leaf(parent, cells, attribute) => {
+                debug_assert!(cells.is_empty());
+                (*parent, Arc::clone(attribute))
+            }
+            _ => panic!("Balanced insertion point was not an empty leaf")
+        };
+
+        let mut chunks = chunks.into_iter();
+        let inserted_len = self.store_balanced_leaf_chunks(
+            &mut chunks,
+            chunk_count,
+            insert_node_idx,
+            parent,
+            &attribute
+        );
+
+        debug_assert!(chunks.next().is_none());
+        debug_assert_eq!(self.nodes[insert_node_idx.idx()].len(), inserted_len);
+
+        // The insertion point previously had length zero, so every ancestor grows by exactly
+        // the size of the new subtree. A root insertion has no ancestors to update.
+        let mut next_parent = parent;
+        while let Some(branch_idx) = next_parent {
+            next_parent = match &mut self.nodes[branch_idx.idx()] {
+                RopeNode::Branch(branch) => {
+                    branch.length += inserted_len;
+                    branch.parent
+                }
+                _ => {
+                    debug_assert!(false, "Parent node is not a branch");
+                    None
+                }
+            };
+        }
+
+        self.verify_tree("Post balanced insertion");
     }
 
     /// 
@@ -647,6 +748,13 @@ where
         // Get the initial leaf length
         let leaf_len    = self.nodes[leaf_node_idx.idx()].len();
         let leaf_pos    = absolute_range.start - leaf_offset;
+
+        // Exact-size iterators can bypass the oversized intermediate leaf entirely. Keep the
+        // existing path for smaller and unknown-size inputs rather than buffering every edit.
+        if absolute_range.start == absolute_range.end && new_cells.size_hint().0 > MAX_LEAF_LENGTH {
+            self.insert_balanced_subtree(leaf_node_idx, leaf_pos, new_cells);
+            return;
+        }
 
         // Replace within the leaf node
         self.replace_cells(leaf_node_idx, (absolute_range.start-leaf_offset)..(absolute_range.end-leaf_offset), new_cells);
