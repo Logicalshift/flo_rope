@@ -180,10 +180,13 @@ fn pull_with_content_actions_rebuild_rope() {
     assert!(attr == &0 && range == (0..1));
 
     let (attr, range) = target.read_attributes(1);
-    assert!(attr == &9 && range == (1..6));
+    assert!(attr == &9 && range == (1..3));
+
+    let (attr, range) = target.read_attributes(3);
+    assert!(attr == &0 && range == (3..6));
 
     let (attr, range) = target.read_attributes(4);
-    assert!(attr == &9 && range == (1..6));
+    assert!(attr == &0 && range == (3..6));
 }
 
 #[test]

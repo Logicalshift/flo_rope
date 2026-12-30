@@ -756,6 +756,34 @@ fn rebalance_collects_runs_in_linear_time_on_a_degenerate_tree() {
 }
 
 #[test]
+fn rebalance_reuses_a_leaf_that_is_already_a_complete_run() {
+    let mut cells = Vec::with_capacity(100);
+    cells.extend(0..37u64);
+
+    let mut rope = AttributedRope::<u64, usize>::from(cells);
+    let (cell_ptr, cell_capacity, attribute_ptr) = match &rope.nodes[0] {
+        RopeNode::Leaf(_, cells, attributes) => {
+            (cells.as_ptr(), cells.capacity(), std::sync::Arc::as_ptr(attributes))
+        }
+        _ => panic!("Expected a single leaf"),
+    };
+
+    rope.rebalance();
+
+    let (new_cell_ptr, new_cell_capacity, new_attribute_ptr) = match &rope.nodes[0] {
+        RopeNode::Leaf(_, cells, attributes) => {
+            (cells.as_ptr(), cells.capacity(), std::sync::Arc::as_ptr(attributes))
+        }
+        _ => panic!("Expected a single leaf"),
+    };
+
+    assert_eq!(new_cell_ptr, cell_ptr, "Rebalancing replaced the cell allocation");
+    assert_eq!(new_cell_capacity, cell_capacity, "Rebalancing changed the cell capacity");
+    assert_eq!(new_attribute_ptr, attribute_ptr, "Rebalancing replaced the attribute allocation");
+    assert!(rope.read_cells(0..rope.len()).cloned().collect::<Vec<_>>() == (0..37u64).collect::<Vec<_>>());
+}
+
+#[test]
 fn rebalance_does_not_clone_cells() {
     const CELL_COUNT: usize = 64;
 
@@ -976,6 +1004,20 @@ mod serde_tests {
             == (0..=cell_count).collect::<Vec<_>>());
         assert!(rope.read_attributes(0) == (&7, 0..cell_count));
         assert!(rope.read_attributes(cell_count) == (&8, cell_count..(cell_count+1)));
+    }
+
+    #[test]
+    fn from_attribute_runs_still_splits_a_single_oversized_run() {
+        let cell_count = MAX_LEAF_LENGTH * 2 + 1;
+        let rope = AttributedRope::<usize, usize>::from_attribute_runs(vec![
+            (7, (0..cell_count).collect()),
+        ]);
+
+        assert_leaf_sizes(&rope);
+        assert_eq!(rope.leaf_count(), 3);
+        assert!(rope.read_cells(0..rope.len()).cloned().collect::<Vec<_>>()
+            == (0..cell_count).collect::<Vec<_>>());
+        assert!(rope.read_attributes(0) == (&7, 0..cell_count));
     }
 
     #[test]

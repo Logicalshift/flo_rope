@@ -788,8 +788,9 @@ where
     /// attached to them are preserved exactly. Neighbouring runs that share the same attributes
     /// may be combined as a side-effect of rebuilding the tree, subject to the maximum leaf size.
     ///
-    /// Because this routine visits every cell in the rope, it is intended to be called manually,
-    /// for example after performing a large batch of edits.
+    /// Runs that need to be combined or split may have their cells moved; leaves that already
+    /// form complete bounded runs are reused without copying. This routine is intended to be
+    /// called manually, for example after performing a large batch of edits.
     ///
     pub fn rebalance(&mut self) {
         // Take the old nodes so the cells and attribute Arcs can be moved into the new tree
@@ -881,6 +882,13 @@ where
         let mut runs = Vec::with_capacity(run_capacity);
 
         for (leaf_count, cell_count) in run_sizes {
+            // A single bounded leaf already is the complete output run. Preserve its cell
+            // allocation, capacity, and attribute Arc instead of copying it into a new leaf.
+            if leaf_count == 1 && cell_count <= MAX_LEAF_LENGTH {
+                runs.push(leaves.next().unwrap());
+                continue;
+            }
+
             let (mut remaining_cells, attributes) = leaves.next().unwrap();
             let mut attributes                    = Some(attributes);
             let mut leaves_remaining              = leaf_count - 1;
