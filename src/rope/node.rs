@@ -78,6 +78,17 @@ impl<Cell, Attribute> RopeNode<Cell, Attribute> {
     }
 
     ///
+    /// Retrieves the height of this subtree. Leaves and empty nodes have height zero.
+    ///
+    #[inline]
+    pub fn height(&self) -> u8 {
+        match self {
+            RopeNode::Empty | RopeNode::Leaf(..)   => 0,
+            RopeNode::Branch(branch)               => branch.height
+        }
+    }
+
+    ///
     /// Retrieves the parent for this node
     ///
     pub fn parent(&self) -> Option<RopeNodeIndex> {

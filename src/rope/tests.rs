@@ -32,6 +32,24 @@ fn assert_leaf_sizes<Cell, Attribute>(rope: &AttributedRope<Cell, Attribute>) {
     }
 }
 
+fn assert_avl<Cell, Attribute>(rope: &AttributedRope<Cell, Attribute>)
+where
+    Cell:       Clone,
+    Attribute:  PartialEq + Clone + Default
+{
+    rope.verify_tree("AVL test assertion");
+
+    let leaves = rope.leaf_count();
+    let depth  = rope.depth();
+    assert_eq!(rope.cached_height() as usize, depth, "Cached height differs from actual depth");
+
+    if leaves > 1 {
+        let log_leaves = (usize::BITS - (leaves - 1).leading_zeros()) as usize;
+        assert!(depth <= 2 * log_leaves,
+            "Depth {} is not logarithmic in {} leaves", depth, leaves);
+    }
+}
+
 #[derive(Default, PartialEq)]
 struct CloneCountedAttribute;
 
@@ -231,6 +249,7 @@ fn multi_leaf_replace_matches_model_for_all_small_ranges() {
                     for end in start..=8 {
                         for replacement_len in [0, 1, 3] {
                             let mut rope = AttributedRope::<_, usize>::from((0..8).collect::<Vec<_>>());
+                            rope.auto_rebalance = balanced;
                             let mut model = (0..8).map(|cell| (cell, 0usize)).collect::<Vec<_>>();
 
                             if leaf_layout == 0 {
@@ -603,14 +622,53 @@ fn repeated_appends_cap_leaf_sizes() {
     let cell_count = MAX_LEAF_LENGTH * 4 + 7;
     let mut rope   = AttributedRope::<_, ()>::new();
 
+    reset_avl_rotation_count();
     for cell in 0..cell_count {
         let pos = rope.len();
         rope.replace(pos..pos, vec![cell]);
     }
 
     assert_leaf_sizes(&rope);
+    assert_avl(&rope);
+    assert!(avl_rotation_count() > 0, "Capping append paths never required a rotation");
     assert!(rope.leaf_count() > 1, "Appending should not leave one unbounded leaf");
     assert!(rope.read_cells(0..cell_count).cloned().collect::<Vec<_>>() == (0..cell_count).collect::<Vec<_>>());
+}
+
+#[test]
+fn automatic_rebalancing_balances_appends_and_prepends() {
+    const COUNT: u64 = 512;
+
+    for prepend in [false, true] {
+        let mut rope = AttributedRope::<u64, u64>::new();
+        reset_avl_rotation_count();
+
+        for value in 0..COUNT {
+            if prepend {
+                rope.replace_attributes(0..0, std::iter::once(value), value + 1);
+            } else {
+                let pos = rope.len();
+                rope.replace_attributes(pos..pos, std::iter::once(value), value + 1);
+            }
+
+            if value % 64 == 0 {
+                assert_avl(&rope);
+            }
+        }
+
+        assert_avl(&rope);
+        assert!(avl_rotation_count() > 0, "No rotations performed for prepend={}", prepend);
+
+        let expected = if prepend {
+            (0..COUNT).rev().collect::<Vec<_>>()
+        } else {
+            (0..COUNT).collect::<Vec<_>>()
+        };
+        assert!(rope.read_cells(0..COUNT as usize).cloned().collect::<Vec<_>>() == expected);
+        for (pos, value) in expected.into_iter().enumerate() {
+            assert_eq!(rope.read_attributes(pos).0, &(value + 1));
+        }
+    }
 }
 
 #[test]
@@ -764,6 +822,7 @@ fn rebalance_preserves_contents_and_attributes() {
 fn rebalance_balances_a_degenerate_tree() {
     // Give every cell a different attribute so the tree ends up with one leaf per cell
     let mut rope = AttributedRope::<_, i64>::from(vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    rope.auto_rebalance = false;
 
     for cell in 0..8 {
         rope.set_attributes(cell..(cell+1), cell as i64);
@@ -843,6 +902,7 @@ fn rebalance_and_compact_combines_adjacent_runs_with_matching_attributes() {
 #[test]
 fn rebalance_is_idempotent() {
     let mut rope = AttributedRope::<_, i64>::from(vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    rope.auto_rebalance = false;
 
     for cell in 0..8 {
         rope.set_attributes(cell..(cell+1), cell as i64);
@@ -863,6 +923,7 @@ fn rebalance_is_idempotent() {
 fn editing_after_rebalance_matches_editing_without_rebalance() {
     let mut rebalanced = AttributedRope::<_, i64>::from(vec![1, 2, 3, 4, 5, 6, 7, 8]);
     let mut reference  = rebalanced.clone();
+    rebalanced.auto_rebalance = false;
 
     for cell in 0..8 {
         rebalanced.set_attributes(cell..(cell+1), cell as i64);
@@ -870,6 +931,7 @@ fn editing_after_rebalance_matches_editing_without_rebalance() {
     }
 
     rebalanced.rebalance();
+    rebalanced.auto_rebalance = true;
 
     // The two ropes start out equal, and should stay equal as they are edited
     assert!(rebalanced == reference);
@@ -895,6 +957,7 @@ fn editing_after_rebalance_matches_editing_without_rebalance() {
 fn rebalance_balances_large_rope() {
     // Build a large rope with one run per cell (so the tree starts off degenerate)
     let mut rope = AttributedRope::<usize, usize>::new();
+    rope.auto_rebalance = false;
     for cell in 0..256 {
         let pos = rope.len();
         rope.replace_attributes(pos..pos, vec![cell], cell);
@@ -921,6 +984,7 @@ fn rebalance_balances_non_power_of_two_run_counts() {
     for num_runs in [1usize, 2, 3, 5, 6, 7, 9, 15, 16, 17] {
         // Give every cell a distinct, non-default attribute so no runs are merged together
         let mut rope = AttributedRope::<usize, usize>::new();
+        rope.auto_rebalance = false;
         for cell in 0..num_runs {
             let pos = rope.len();
             rope.replace_attributes(pos..pos, vec![cell], cell + 1);
@@ -949,6 +1013,7 @@ fn rebalance_collects_runs_in_linear_time_on_a_degenerate_tree() {
 
     // Appending distinct runs at the end creates a tree with depth RUN_COUNT-1
     let mut rope = AttributedRope::<usize, usize>::new();
+    rope.auto_rebalance = false;
     for cell in 0..RUN_COUNT {
         let pos = rope.len();
         rope.replace_attributes(pos..pos, vec![cell], cell);
@@ -999,6 +1064,7 @@ fn multi_leaf_replace_visits_each_branch_once() {
     const RUN_COUNT: usize = 64;
 
     let mut rope = AttributedRope::<usize, usize>::new();
+    rope.auto_rebalance = false;
     for cell in 0..RUN_COUNT {
         let pos = rope.len();
         rope.replace_attributes(pos..pos, vec![cell], cell);
@@ -1027,6 +1093,7 @@ fn rebalance_does_not_clone_cells() {
     }).collect::<Vec<_>>();
 
     let mut rope = AttributedRope::<_, usize>::from(cells);
+    rope.auto_rebalance = false;
     for cell in 0..CELL_COUNT {
         rope.set_attributes(cell..(cell+1), cell);
     }
@@ -1088,7 +1155,9 @@ fn leaf_cap_random_edits_match_model() {
     let mut rope = AttributedRope::<_, usize>::from(initial.clone());
     let mut model = initial.into_iter().map(|cell| (cell, 0usize)).collect::<Vec<_>>();
 
-    for step in 0..300 {
+    // Long enough to cover multi-leaf edits that change a subtree height by more than
+    // one; those require further repair after the first rotation.
+    for step in 0..3000 {
         if model.len() > MAX_LEAF_LENGTH * 2 {
             let start = next_random() % (model.len() - MAX_LEAF_LENGTH);
             let end = model.len();
@@ -1139,6 +1208,7 @@ fn leaf_cap_random_edits_match_model() {
         }
 
         assert_leaf_sizes(&rope);
+        assert_avl(&rope);
         assert_eq!(rope.len(), model.len(), "Length differs at step {}", step);
         assert!(rope.read_cells(0..rope.len()).cloned().collect::<Vec<_>>()
             == model.iter().map(|cell| cell.0).collect::<Vec<_>>(), "Cells differ at step {}", step);

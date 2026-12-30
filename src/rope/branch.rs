@@ -19,5 +19,8 @@ pub struct RopeBranch {
     pub length: usize,
 
     /// The parent of this branch, or None if this is the root node
-    pub parent: Option<RopeNodeIndex>
+    pub parent: Option<RopeNodeIndex>,
+
+    /// The height of this subtree. Leaves have height zero.
+    pub height: u8
 }

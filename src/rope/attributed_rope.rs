@@ -39,6 +39,9 @@ std::thread_local! {
     
     /// Number of branch nodes visited by edit-specific tree and ancestor walks
     static EDIT_BRANCH_VISITS: std::cell::Cell<usize> = std::cell::Cell::new(0);
+
+    /// Number of AVL rotations performed
+    static AVL_ROTATION_COUNT: std::cell::Cell<usize> = std::cell::Cell::new(0);
 }
 
 #[cfg(test)]
@@ -76,11 +79,27 @@ pub(super) fn edit_branch_visits() -> usize {
     EDIT_BRANCH_VISITS.with(|visits| visits.get())
 }
 
+#[cfg(test)]
+pub(super) fn reset_avl_rotation_count() {
+    AVL_ROTATION_COUNT.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+pub(super) fn avl_rotation_count() -> usize {
+    AVL_ROTATION_COUNT.with(|count| count.get())
+}
+
+#[cfg(test)]
+fn record_avl_rotation() {
+    AVL_ROTATION_COUNT.with(|count| count.set(count.get() + 1));
+}
+
 ///
 /// The attributed rope struct provides the simplest implementation of a generic rope with attributes.
 ///
 /// This struct is suitable for data storage of bulk vectors of data where frequent and arbitrary editing
-/// is needed. Using a `u8` cell to represent UTF-8 makes this a suitable data type for building something
+/// is needed. Structural edits keep the tree AVL-balanced, giving logarithmic lookup and edit paths.
+/// Using a `u8` cell to represent UTF-8 makes this a suitable data type for building something
 /// like a text editor around, although for interactive applications, the streaming rope classes might be
 /// more suitable as they can dynamically notify about their updates.
 ///
@@ -93,7 +112,11 @@ pub struct AttributedRope<Cell, Attribute> {
     root_node_idx: RopeNodeIndex,
 
     /// List of nodes that are not being used
-    free_nodes: Vec<RopeNodeIndex>
+    free_nodes: Vec<RopeNodeIndex>,
+
+    /// Tests can suspend rotations to construct deliberately degenerate trees
+    #[cfg(test)]
+    pub(super) auto_rebalance: bool,
 }
 
 impl<Cell, Attribute> AttributedRope<Cell, Attribute> 
@@ -108,37 +131,74 @@ where
         AttributedRope {
             nodes:          vec![RopeNode::Leaf(None, vec![], Arc::new(Attribute::default()))],
             root_node_idx:  RopeNodeIndex::new(0),
-            free_nodes:     vec![]
+            free_nodes:     vec![],
+
+            #[cfg(test)]
+            auto_rebalance: true
         }
     }
 
     ///
-    /// Verifies that the tree is valid (lengths are correct, all empty nodes in free list)
-    ///
-    /// In non-test configurations, this is just a no-op, this just ensures that bugs are caught early
-    /// and close to the code that is broken.
+    /// Verifies arena membership, parent links, cached metadata, and (when enabled) AVL balance.
+    /// The traversal is iterative so this is also safe for deliberately degenerate test trees.
     ///
     #[cfg(test)]
-    fn verify_tree(&self, why: &'static str) { 
-        // Every empty node must be in the free nodes list
+    pub(super) fn verify_tree(&self, why: &'static str) {
+        assert!(self.root_node().parent().is_none(), "Root has a parent: {}", why);
+
+        // Check free nodes and all local branch invariants.
         for node_idx in 0..self.nodes.len() {
-            if let RopeNode::Empty = &self.nodes[node_idx] {
-                assert!(self.free_nodes.contains(&RopeNodeIndex::new(node_idx)), "Empty node not in free list: {}", why);
+            let index = RopeNodeIndex::new(node_idx);
+            match &self.nodes[node_idx] {
+                RopeNode::Empty => {
+                    assert!(self.free_nodes.contains(&index), "Empty node not in free list: {}", why);
+                }
+
+                RopeNode::Leaf(..) => {}
+
+                RopeNode::Branch(branch) => {
+                    let left  = &self.nodes[branch.left.idx()];
+                    let right = &self.nodes[branch.right.idx()];
+
+                    assert_eq!(left.parent(), Some(index), "Incorrect left parent: {}", why);
+                    assert_eq!(right.parent(), Some(index), "Incorrect right parent: {}", why);
+                    assert_eq!(branch.length, left.len() + right.len(), "Incorrect branch length: {}", why);
+                    assert_eq!(branch.height, left.height().max(right.height()) + 1, "Incorrect branch height: {}", why);
+
+                    if self.rebalancing_enabled() {
+                        let balance = left.height() as i16 - right.height() as i16;
+                        assert!(balance.abs() <= 1, "AVL balance factor {} at node {}: {}", balance, node_idx, why);
+                    }
+                }
             }
         }
 
-        // Every free node must be empty
         for free_idx in self.free_nodes.iter() {
-            assert!(if let RopeNode::Empty = self.nodes[free_idx.idx()] { true } else { false }, "Free node not empty: {}", why);
+            assert!(matches!(self.nodes[free_idx.idx()], RopeNode::Empty), "Free node not empty: {}", why);
         }
 
-        // All node lengths must be valid (sum of the child nodes for branchs)
-        for node_idx in 0..self.nodes.len() {
-            if let RopeNode::Branch(branch) = &self.nodes[node_idx] {
-                let left_len = self.nodes[branch.left.idx()].len();
-                let right_len = self.nodes[branch.right.idx()].len();
+        // Every live node must be reachable from the root exactly once. This catches cycles,
+        // detached subtrees, and stale child links left behind by a rotation.
+        let mut visited  = vec![false; self.nodes.len()];
+        let mut pending  = vec![self.root_node_idx];
+        while let Some(node_idx) = pending.pop() {
+            assert!(!visited[node_idx.idx()], "Node visited more than once: {}", why);
+            visited[node_idx.idx()] = true;
 
-                assert!(branch.length == left_len + right_len, "Incorrect branch length: {}", why);
+            match &self.nodes[node_idx.idx()] {
+                RopeNode::Empty => panic!("Free node reachable from root: {}", why),
+                RopeNode::Leaf(..) => {}
+                RopeNode::Branch(branch) => {
+                    pending.push(branch.right);
+                    pending.push(branch.left);
+                }
+            }
+        }
+
+        for (node_idx, node) in self.nodes.iter().enumerate() {
+            match node {
+                RopeNode::Empty => assert!(!visited[node_idx], "Free node visited: {}", why),
+                _               => assert!(visited[node_idx], "Live node detached from root {}: {}", node_idx, why)
             }
         }
      }
@@ -158,7 +218,10 @@ where
             return AttributedRope {
                 nodes:          vec![RopeNode::Leaf(None, cells.collect(), Arc::new(Attribute::default()))],
                 root_node_idx:  RopeNodeIndex::new(0),
-                free_nodes:     vec![]
+                free_nodes:     vec![],
+
+                #[cfg(test)]
+                auto_rebalance: true
             };
         }
 
@@ -193,6 +256,234 @@ where
     ///
     fn root_node<'a>(&'a self) -> &'a RopeNode<Cell, Attribute> {
         &self.nodes[self.root_node_idx.idx()]
+    }
+
+    #[inline]
+    fn rebalancing_enabled(&self) -> bool {
+        #[cfg(test)]
+        { self.auto_rebalance }
+
+        #[cfg(not(test))]
+        { true }
+    }
+
+    /// Returns the children and parent of a branch without holding a borrow into the arena.
+    #[inline]
+    fn branch_parts(&self, node_idx: RopeNodeIndex) -> (RopeNodeIndex, RopeNodeIndex, Option<RopeNodeIndex>) {
+        match &self.nodes[node_idx.idx()] {
+            RopeNode::Branch(branch) => (branch.left, branch.right, branch.parent),
+            _                        => panic!("Expected a branch node")
+        }
+    }
+
+    #[inline]
+    fn set_parent(&mut self, node_idx: RopeNodeIndex, parent: Option<RopeNodeIndex>) {
+        match &mut self.nodes[node_idx.idx()] {
+            RopeNode::Leaf(node_parent, _, _) => { *node_parent = parent; }
+            RopeNode::Branch(branch)          => { branch.parent = parent; }
+            RopeNode::Empty                   => panic!("Cannot set the parent of a free node")
+        }
+    }
+
+    /// Recomputes all cached metadata for a branch from its current children.
+    fn refresh_branch(&mut self, node_idx: RopeNodeIndex) {
+        let (left_idx, right_idx, _) = self.branch_parts(node_idx);
+        let left   = &self.nodes[left_idx.idx()];
+        let right  = &self.nodes[right_idx.idx()];
+        let length = left.len() + right.len();
+        let height = left.height().max(right.height()).checked_add(1).expect("Rope height exceeds u8");
+
+        match &mut self.nodes[node_idx.idx()] {
+            RopeNode::Branch(branch) => {
+                branch.length = length;
+                branch.height = height;
+            }
+            _ => unreachable!()
+        }
+    }
+
+    /// Connects a rotated subtree root where the previous root was attached.
+    fn attach_subtree_root(&mut self, previous_root: RopeNodeIndex, new_root: RopeNodeIndex) {
+        if previous_root == new_root {
+            return;
+        }
+
+        let parent = self.nodes[new_root.idx()].parent();
+        match parent {
+            Some(parent_idx) => {
+                match &mut self.nodes[parent_idx.idx()] {
+                    RopeNode::Branch(branch) => {
+                        if branch.left == previous_root {
+                            branch.left = new_root;
+                        } else if branch.right == previous_root {
+                            branch.right = new_root;
+                        } else {
+                            panic!("Rotated subtree was not linked to its parent");
+                        }
+                    }
+                    _ => panic!("Parent of a rotated subtree was not a branch")
+                }
+            }
+
+            None => {
+                debug_assert_eq!(self.root_node_idx, previous_root);
+                self.root_node_idx = new_root;
+            }
+        }
+    }
+
+    /// Rotates left around `root_idx`, returning the new subtree root.
+    fn rotate_left(&mut self, root_idx: RopeNodeIndex) -> RopeNodeIndex {
+        let (_, right_idx, parent) = self.branch_parts(root_idx);
+        let (transfer_idx, _, right_parent) = self.branch_parts(right_idx);
+        debug_assert_eq!(right_parent, Some(root_idx));
+
+        // Move the right child's left subtree to become the old root's right subtree.
+        match &mut self.nodes[root_idx.idx()] {
+            RopeNode::Branch(branch) => { branch.right = transfer_idx; }
+            _                        => unreachable!()
+        }
+        self.set_parent(transfer_idx, Some(root_idx));
+
+        // Put the old root below the new root and connect the new root to the old parent.
+        match &mut self.nodes[right_idx.idx()] {
+            RopeNode::Branch(branch) => {
+                branch.left   = root_idx;
+                branch.parent = parent;
+            }
+            _ => unreachable!()
+        }
+        self.set_parent(root_idx, Some(right_idx));
+        self.attach_subtree_root(root_idx, right_idx);
+
+        // The old root is now lower in the tree, so its metadata must be refreshed first.
+        self.refresh_branch(root_idx);
+        self.refresh_branch(right_idx);
+
+        #[cfg(test)]
+        record_avl_rotation();
+
+        right_idx
+    }
+
+    /// Rotates right around `root_idx`, returning the new subtree root.
+    fn rotate_right(&mut self, root_idx: RopeNodeIndex) -> RopeNodeIndex {
+        let (left_idx, _, parent) = self.branch_parts(root_idx);
+        let (_, transfer_idx, left_parent) = self.branch_parts(left_idx);
+        debug_assert_eq!(left_parent, Some(root_idx));
+
+        // Move the left child's right subtree to become the old root's left subtree.
+        match &mut self.nodes[root_idx.idx()] {
+            RopeNode::Branch(branch) => { branch.left = transfer_idx; }
+            _                        => unreachable!()
+        }
+        self.set_parent(transfer_idx, Some(root_idx));
+
+        // Put the old root below the new root and connect the new root to the old parent.
+        match &mut self.nodes[left_idx.idx()] {
+            RopeNode::Branch(branch) => {
+                branch.right  = root_idx;
+                branch.parent = parent;
+            }
+            _ => unreachable!()
+        }
+        self.set_parent(root_idx, Some(left_idx));
+        self.attach_subtree_root(root_idx, left_idx);
+
+        self.refresh_branch(root_idx);
+        self.refresh_branch(left_idx);
+
+        #[cfg(test)]
+        record_avl_rotation();
+
+        left_idx
+    }
+
+    #[inline]
+    fn balance_factor(&self, node_idx: RopeNodeIndex) -> i16 {
+        match &self.nodes[node_idx.idx()] {
+            RopeNode::Branch(branch) => {
+                self.nodes[branch.left.idx()].height() as i16 - self.nodes[branch.right.idx()].height() as i16
+            }
+            _ => 0
+        }
+    }
+
+    /// Refreshes one branch and performs any rotation needed to restore the AVL invariant.
+    /// The returned subtree root remains attached to the branch's original parent.
+    fn rebalance_node(&mut self, node_idx: RopeNodeIndex) -> RopeNodeIndex {
+        self.refresh_branch(node_idx);
+
+        if !self.rebalancing_enabled() {
+            return node_idx;
+        }
+
+        let (left_idx, right_idx, _) = self.branch_parts(node_idx);
+        let left_height  = self.nodes[left_idx.idx()].height() as i16;
+        let right_height = self.nodes[right_idx.idx()].height() as i16;
+        let balance      = left_height - right_height;
+
+        if balance.abs() <= 1 {
+            return node_idx;
+        }
+
+        let new_root = if balance > 1 {
+            let (left_left, left_right, _) = self.branch_parts(left_idx);
+            if self.nodes[left_left.idx()].height() >= self.nodes[left_right.idx()].height() {
+                self.rotate_right(node_idx)
+            } else {
+                self.rotate_left(left_idx);
+                self.rotate_right(node_idx)
+            }
+        } else {
+            let (right_left, right_right, _) = self.branch_parts(right_idx);
+            if self.nodes[right_left.idx()].height() <= self.nodes[right_right.idx()].height() {
+                self.rotate_left(node_idx)
+            } else {
+                self.rotate_right(right_idx);
+                self.rotate_left(node_idx)
+            }
+        };
+
+        // A multi-leaf edit can change a child's height by more than one, so unlike
+        // single-leaf AVL insertion/deletion, one rotation is not always sufficient.
+        // Both roots were refreshed by the rotation; avoid recursive work in the common
+        // case where they are already balanced.
+        let old_balance = self.balance_factor(node_idx);
+        let new_balance = self.balance_factor(new_root);
+        if old_balance.abs() <= 1 && new_balance.abs() <= 1 {
+            return new_root;
+        }
+
+        // The old root is now a direct child of new_root. Repair it first, then repair
+        // the new root because repairing its child can change its own balance factor.
+        if old_balance.abs() > 1 {
+            let repaired_old_root = self.rebalance_node(node_idx);
+            debug_assert_eq!(self.nodes[repaired_old_root.idx()].parent(), Some(new_root));
+        }
+        self.rebalance_node(new_root)
+    }
+
+    /// Rebalances all ancestors from `start` to the root.
+    fn rebalance_path(&mut self, start: Option<RopeNodeIndex>) {
+        let mut next_node = start;
+
+        while let Some(node_idx) = next_node {
+            #[cfg(test)]
+            record_edit_branch_visit();
+
+            let parent = self.nodes[node_idx.idx()].parent();
+            let old_height = self.nodes[node_idx.idx()].height();
+            let new_root = self.rebalance_node(node_idx);
+            debug_assert_eq!(self.nodes[new_root.idx()].parent(), parent);
+
+            // Cell lengths are maintained by the editing operation itself. If the subtree
+            // height is unchanged, every ancestor's height and balance factor is also unchanged.
+            if old_height == self.nodes[new_root.idx()].height() {
+                break;
+            }
+            next_node = parent;
+        }
     }
 
     ///
@@ -230,12 +521,14 @@ where
 
                 // Replace the leaf node with the new node
                 self.nodes[leaf_node_idx.idx()] = RopeNode::Branch(RopeBranch {
-                    left:   left_idx,
-                    right:  right_idx,
-                    length: length,
-                    parent: parent
+                    left:       left_idx,
+                    right:      right_idx,
+                    length:     length,
+                    parent:     parent,
+                    height:     1
                 });
 
+                self.rebalance_path(parent);
                 self.verify_tree("Post-split");
 
                 left_idx
@@ -298,6 +591,8 @@ where
 
                 debug_assert!(length == leaf_len);
                 debug_assert!(chunks.next().is_none());
+
+                self.rebalance_path(parent);
             }
 
             leaf_node => {
@@ -346,12 +641,14 @@ where
                 chunks, right_chunk_count, right_idx, Some(node_idx), attribute
             );
             let length = left_len + right_len;
+            let height = self.nodes[left_idx.idx()].height().max(self.nodes[right_idx.idx()].height()) + 1;
 
             self.nodes[node_idx.idx()] = RopeNode::Branch(RopeBranch {
                 left:   left_idx,
                 right:  right_idx,
                 length,
-                parent
+                parent,
+                height
             });
 
             length
@@ -502,6 +799,7 @@ where
             };
         }
 
+        self.rebalance_path(parent);
         self.verify_tree("Post balanced insertion");
     }
 
@@ -564,6 +862,7 @@ where
 
         // Take the leaf node, leaving it empty
         let leaf_node = self.nodes[leaf_node_idx.idx()].take();
+        let mut rebalance_from = None;
 
         // Remove the branch node for this leaf
         match leaf_node {
@@ -587,6 +886,8 @@ where
 
                     _ => panic!("Parent node must be a branch node")
                 };
+
+                rebalance_from = grandparent_node_idx;
 
                 // Change the grandparent to point at the remaining node
                 match grandparent_node_idx {
@@ -661,6 +962,7 @@ where
             }
         }
 
+        self.rebalance_path(rebalance_from);
         self.verify_tree("post-join");
     }
 
@@ -814,19 +1116,18 @@ where
         };
 
         if left_result.1 > 0 && right_result.1 > 0 {
-            let length = left_result.1 + right_result.1;
-
             match &mut self.nodes[branch_node_idx.idx()] {
                 RopeNode::Branch(branch) => {
-                    branch.left   = left_result.0;
-                    branch.right  = right_result.0;
-                    branch.length = length;
+                    branch.left  = left_result.0;
+                    branch.right = right_result.0;
                 }
 
                 _ => unreachable!()
             }
 
-            return (branch_node_idx, length);
+            let new_root = self.rebalance_node(branch_node_idx);
+            let length   = self.nodes[new_root.idx()].len();
+            return (new_root, length);
         }
 
         // A zero-length result is always represented by one empty leaf. Keep the non-empty
@@ -1139,11 +1440,9 @@ where
     ///
     /// Rebuilds the tree of this rope so that it is balanced, without compacting attribute runs
     ///
-    /// Editing a rope can leave its tree in a very unbalanced state: repeatedly inserting or
-    /// deleting at one end of the rope, for example, builds something closer to a linked list
-    /// than a tree, which makes lookups slower. Calling this method reorganises the rope into a
-    /// balanced binary tree, so that the depth of the tree is proportional to the logarithm of
-    /// the number of leaves it contains.
+    /// Editing keeps the tree AVL-balanced automatically. This method additionally rebuilds a
+    /// perfectly balanced tree and releases unused arena slots, which can be useful after a batch
+    /// of edits or before measuring memory usage.
     ///
     /// This only changes the tree topology. Non-empty leaves are reused as-is, preserving their
     /// cell allocations, capacities, boundaries, and attribute Arcs. Adjacent leaves are not
@@ -1341,12 +1640,14 @@ where
 
             // Combine the two subtrees into a branch
             let length = nodes[left_idx.idx()].len() + nodes[right_idx.idx()].len();
+            let height = nodes[left_idx.idx()].height().max(nodes[right_idx.idx()].height()) + 1;
 
             nodes.push(RopeNode::Branch(RopeBranch {
                 left:   left_idx,
                 right:  right_idx,
                 length: length,
-                parent: None
+                parent: None,
+                height
             }));
 
             let branch_idx = RopeNodeIndex::new(nodes.len()-1);
@@ -1371,6 +1672,13 @@ where
     }
 
     ///
+    /// Returns the cached root height in O(1).
+    ///
+    #[cfg(test)]
+    pub(super) fn cached_height(&self) -> u8 {
+        self.root_node().height()
+    }
+
     /// Returns the depth of the tree (the number of branches on the longest path from the root to a leaf)
     ///
     #[cfg(test)]
@@ -1683,7 +1991,10 @@ where
         let rope = AttributedRope {
             nodes,
             root_node_idx,
-            free_nodes:     vec![]
+            free_nodes:     vec![],
+
+            #[cfg(test)]
+            auto_rebalance: true
         };
 
         rope.verify_tree("post from_attribute_runs");
