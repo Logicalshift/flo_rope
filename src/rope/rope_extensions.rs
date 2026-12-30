@@ -46,6 +46,9 @@ Attribute:  PartialEq+Clone+Default {
         if self.len() != other.len() {
             return false;
         }
+        if self.len() == 0 {
+            return true;
+        }
 
         // Compare cells
         let mut cells_a = self.read_cells(0..self.len());

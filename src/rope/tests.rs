@@ -485,6 +485,21 @@ fn extend_rope_references() {
 }
 
 #[test]
+fn equal_empty() {
+    let rope1 = AttributedRope::<u8, i64>::new();
+    let rope2 = AttributedRope::<u8, i64>::new();
+
+    assert!(rope1 == rope2);
+
+    let mut rope3 = AttributedRope::<u8, i64>::from(vec![1, 2, 3]);
+    rope3.set_attributes(0..3, 42);
+    rope3.replace(0..3, vec![]);
+
+    assert!(rope1 == rope3);
+    assert!(rope3 == rope1);
+}
+
+#[test]
 fn equal_cells() {
     let rope1 = AttributedRope::<_, ()>::from(vec![1, 2, 3]);
     let rope2 = AttributedRope::<_, ()>::from(vec![1, 2, 3]);
