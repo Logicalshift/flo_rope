@@ -88,7 +88,7 @@ where
     pub fn new() -> AttributedRope<Cell, Attribute> {
         AttributedRope {
             nodes:          vec![RopeNode::Leaf(None, vec![], Arc::new(Attribute::default()))],
-            root_node_idx:  RopeNodeIndex(0),
+            root_node_idx:  RopeNodeIndex::new(0),
             free_nodes:     vec![]
         }
     }
@@ -138,7 +138,7 @@ where
         if cells.size_hint().1.map_or(false, |upper| upper <= MAX_LEAF_LENGTH) {
             return AttributedRope {
                 nodes:          vec![RopeNode::Leaf(None, cells.collect(), Arc::new(Attribute::default()))],
-                root_node_idx:  RopeNodeIndex(0),
+                root_node_idx:  RopeNodeIndex::new(0),
                 free_nodes:     vec![]
             };
         }
@@ -160,12 +160,12 @@ where
         if let Some(free_node) = self.free_nodes.pop() {
             // Store in this free node
             self.nodes[free_node] = node;
-            RopeNodeIndex(free_node)
+            RopeNodeIndex::new(free_node)
         } else {
             // Create a new node
             let free_node = self.nodes.len();
             self.nodes.push(node);
-            RopeNodeIndex(free_node)
+            RopeNodeIndex::new(free_node)
         }
     }
 
@@ -961,7 +961,7 @@ where
         let root_node_idx = if leaf_count == 0 {
             // Empty ropes are represented by a single empty leaf node with the default attributes
             nodes.push(RopeNode::Leaf(None, vec![], Arc::new(Attribute::default())));
-            RopeNodeIndex(0)
+            RopeNodeIndex::new(0)
         } else {
             let mut leaves = leaves.into_iter();
             Self::build_balanced_tree(&mut leaves, leaf_count, &mut nodes)
@@ -1104,7 +1104,7 @@ where
             let (cells, attributes) = leaves.next().unwrap();
 
             nodes.push(RopeNode::Leaf(None, cells, attributes));
-            RopeNodeIndex(nodes.len()-1)
+            RopeNodeIndex::new(nodes.len()-1)
         } else {
             // Build the left and right subtrees from consecutive halves of the leaves
             let left_leaf_count  = leaf_count/2;
@@ -1122,7 +1122,7 @@ where
                 parent: None
             }));
 
-            let branch_idx = RopeNodeIndex(nodes.len()-1);
+            let branch_idx = RopeNodeIndex::new(nodes.len()-1);
 
             // The children of the new branch now have this node as their parent
             Self::set_node_parent(nodes, left_idx, branch_idx);
@@ -1446,7 +1446,7 @@ where
 
         let root_node_idx = if run_count == 0 {
             nodes.push(RopeNode::Leaf(None, vec![], Arc::new(Attribute::default())));
-            RopeNodeIndex(0)
+            RopeNodeIndex::new(0)
         } else {
             Self::build_balanced_tree(&mut runs, run_count, &mut nodes)
         };

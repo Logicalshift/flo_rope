@@ -11,9 +11,13 @@ use serde::{Deserialize, Serialize};
 ///
 #[derive(Clone, Copy, PartialEq, Debug)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-pub struct RopeNodeIndex(pub usize);
+pub struct RopeNodeIndex(u32);
 
 impl RopeNodeIndex {
+    pub fn new(idx: usize) -> Self {
+        RopeNodeIndex(idx as _)
+    }
+
     pub fn idx(self) -> usize {
         self.into()
     }
@@ -22,7 +26,7 @@ impl RopeNodeIndex {
 impl Into<usize> for RopeNodeIndex {
     fn into(self) -> usize {
         let RopeNodeIndex(idx) = self;
-        idx
+        idx as _
     }
 }
 
