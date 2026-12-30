@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 pub struct RopeNodeIndex(u32);
 
 impl RopeNodeIndex {
-    pub fn new(idx: usize) -> Self {
-        RopeNodeIndex(idx as _)
+    pub fn new(idx: u32) -> Self {
+        RopeNodeIndex(idx)
     }
 
     pub fn idx(self) -> usize {

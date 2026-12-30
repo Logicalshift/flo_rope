@@ -74,7 +74,7 @@ pub struct AttributedRope<Cell, Attribute> {
     root_node_idx: RopeNodeIndex,
 
     /// List of nodes that are not being used
-    free_nodes: Vec<usize>
+    free_nodes: Vec<RopeNodeIndex>
 }
 
 impl<Cell, Attribute> AttributedRope<Cell, Attribute> 
@@ -102,15 +102,15 @@ where
     #[cfg(test)]
     fn verify_tree(&self, why: &'static str) { 
         // Every empty node must be in the free nodes list
-        for node_idx in 0..self.nodes.len() {
-            if let RopeNode::Empty = &self.nodes[node_idx] {
-                assert!(self.free_nodes.contains(&node_idx), "Empty node not in free list: {}", why);
+        for node_idx in 0..u32::try_from(self.nodes.len()).unwrap() {
+            if let RopeNode::Empty = &self.nodes[node_idx as usize] {
+                assert!(self.free_nodes.contains(&RopeNodeIndex::new(node_idx)), "Empty node not in free list: {}", why);
             }
         }
 
         // Every free node must be empty
         for free_idx in self.free_nodes.iter() {
-            assert!(if let RopeNode::Empty = self.nodes[*free_idx] { true } else { false }, "Free node not empty: {}", why);
+            assert!(if let RopeNode::Empty = self.nodes[free_idx.idx()] { true } else { false }, "Free node not empty: {}", why);
         }
 
         // All node lengths must be valid (sum of the child nodes for branchs)
@@ -159,13 +159,13 @@ where
         // Try to use an existing empty node if there is one
         if let Some(free_node) = self.free_nodes.pop() {
             // Store in this free node
-            self.nodes[free_node] = node;
-            RopeNodeIndex::new(free_node)
+            self.nodes[free_node.idx()] = node;
+            free_node
         } else {
             // Create a new node
             let free_node = self.nodes.len();
             self.nodes.push(node);
-            RopeNodeIndex::new(free_node)
+            RopeNodeIndex::new(free_node.try_into().unwrap())
         }
     }
 
@@ -598,8 +598,8 @@ where
                 }
 
                 // The parent and leaf node are no longer referenced
-                self.free_nodes.push(leaf_node_idx.idx());
-                self.free_nodes.push(parent_node_idx.idx());
+                self.free_nodes.push(leaf_node_idx);
+                self.free_nodes.push(parent_node_idx);
 
                 // Join the text if the original leaf node is non-empty
                 let joined_cells = !lhs_cells.is_empty();
@@ -1104,7 +1104,7 @@ where
             let (cells, attributes) = leaves.next().unwrap();
 
             nodes.push(RopeNode::Leaf(None, cells, attributes));
-            RopeNodeIndex::new(nodes.len()-1)
+            RopeNodeIndex::new((nodes.len()-1).try_into().unwrap())
         } else {
             // Build the left and right subtrees from consecutive halves of the leaves
             let left_leaf_count  = leaf_count/2;
@@ -1122,7 +1122,7 @@ where
                 parent: None
             }));
 
-            let branch_idx = RopeNodeIndex::new(nodes.len()-1);
+            let branch_idx = RopeNodeIndex::new((nodes.len()-1).try_into().unwrap());
 
             // The children of the new branch now have this node as their parent
             Self::set_node_parent(nodes, left_idx, branch_idx);
