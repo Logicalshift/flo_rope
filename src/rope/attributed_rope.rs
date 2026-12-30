@@ -819,7 +819,10 @@ where
     ///
     fn rebuild_balanced(&mut self, leaves: Vec<(Vec<Cell>, Arc<Attribute>)>, why: &'static str) {
         let leaf_count = leaves.len();
-        let mut nodes  = vec![];
+
+        // A tree with n leaves has n-1 branch nodes. Empty ropes have one empty leaf instead.
+        let node_capacity = if leaf_count == 0 { 1 } else { leaf_count.saturating_mul(2) - 1 };
+        let mut nodes     = Vec::with_capacity(node_capacity);
 
         let root_node_idx = if leaf_count == 0 {
             // Empty ropes are represented by a single empty leaf node with the default attributes
