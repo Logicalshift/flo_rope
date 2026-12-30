@@ -326,6 +326,47 @@ fn bench_bulk_construction(criterion: &mut Criterion) {
     group.finish();
 }
 
+fn bench_streaming_construction(criterion: &mut Criterion) {
+    let mut group = criterion.benchmark_group("construction_from_stream");
+
+    for count in [1_000_000, 4_000_000, 16_000_000] {
+        group.throughput(Throughput::Elements(count as u64));
+        group.bench_with_input(
+            BenchmarkId::from_parameter(count),
+            &count,
+            |bencher, &count| {
+                bencher.iter_custom(|iterations| {
+                    let mut total = Duration::ZERO;
+
+                    for _ in 0..iterations {
+                        // Generate cells on demand so no giant input allocation is present.
+                        let mut next = 0u64;
+                        let count = count as u64;
+                        let stream = std::iter::from_fn(move || {
+                            if next < count {
+                                let value = next;
+                                next += 1;
+                                Some(value)
+                            } else {
+                                None
+                            }
+                        });
+
+                        let start = Instant::now();
+                        let rope = AttributedRope::<u64, ()>::from(stream);
+                        total += start.elapsed();
+                        drop(black_box(rope));
+                    }
+
+                    total
+                });
+            },
+        );
+    }
+
+    group.finish();
+}
+
 fn bench_bulk_insert(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("construction_bulk_insert");
 
@@ -399,6 +440,7 @@ fn main() {
     bench_full_scans(&mut criterion);
     bench_attribute_extents(&mut criterion);
     bench_bulk_construction(&mut criterion);
+    bench_streaming_construction(&mut criterion);
     bench_bulk_insert(&mut criterion);
     bench_iteration(&mut criterion);
 

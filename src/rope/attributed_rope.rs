@@ -132,15 +132,23 @@ where
     /// Creates a rope from a list of cells
     ///
     pub fn from<NewCells: IntoIterator<Item=Cell>>(cells: NewCells) -> AttributedRope<Cell, Attribute> {
-        let mut rope = AttributedRope {
-            nodes:          vec![RopeNode::Leaf(None, cells.into_iter().collect(), Arc::new(Attribute::default()))],
-            root_node_idx:  RopeNodeIndex(0),
-            free_nodes:     vec![]
-        };
+        let cells = cells.into_iter();
 
-        let root_node_idx = rope.root_node_idx;
-        rope.cap_leaf_size(root_node_idx);
+        // Avoid the chunk-vector overhead when the iterator guarantees that one leaf is enough.
+        if cells.size_hint().1.map_or(false, |upper| upper <= MAX_LEAF_LENGTH) {
+            return AttributedRope {
+                nodes:          vec![RopeNode::Leaf(None, cells.collect(), Arc::new(Attribute::default()))],
+                root_node_idx:  RopeNodeIndex(0),
+                free_nodes:     vec![]
+            };
+        }
 
+        let mut rope       = Self::new();
+        let root_node_idx  = rope.root_node_idx;
+
+        // An empty root lets the balanced insertion path consume the iterator directly into
+        // final leaf allocations, without first collecting one oversized vector.
+        rope.insert_balanced_subtree(root_node_idx, 0, cells);
         rope
     }
 
@@ -385,19 +393,37 @@ where
         let mut chunks      = Vec::with_capacity(min_chunk_count);
         let mut new_cells   = new_cells;
 
-        // Move each cell directly into its final bounded leaf. An exact multiple of the leaf
-        // size produces one final empty read, but no empty chunk.
-        loop {
-            let chunk     = new_cells.by_ref().take(MAX_LEAF_LENGTH).collect::<Vec<_>>();
-            let chunk_len = chunk.len();
+        // Move each cell directly into its final bounded leaf. Bounded iterators retain the
+        // specialized `Take::collect` path used by vectors and other exact-size inputs.
+        if new_cells.size_hint().1.is_some() {
+            loop {
+                let chunk     = new_cells.by_ref().take(MAX_LEAF_LENGTH).collect::<Vec<_>>();
+                let chunk_len = chunk.len();
 
-            if chunk_len == 0 {
-                break;
+                if chunk_len == 0 {
+                    break;
+                }
+
+                chunks.push(chunk);
+                if chunk_len < MAX_LEAF_LENGTH {
+                    break;
+                }
+            }
+        } else {
+            // Unknown-size streams cannot use a trusted-length collection. Fill chunks directly,
+            // reserving full chunks after the first one and trimming only the final partial chunk.
+            let mut chunk = Vec::new();
+            for cell in new_cells.by_ref() {
+                if chunk.len() == MAX_LEAF_LENGTH {
+                    chunks.push(chunk);
+                    chunk = Vec::with_capacity(MAX_LEAF_LENGTH);
+                }
+                chunk.push(cell);
             }
 
-            chunks.push(chunk);
-            if chunk_len < MAX_LEAF_LENGTH {
-                break;
+            if !chunk.is_empty() {
+                chunk.shrink_to_fit();
+                chunks.push(chunk);
             }
         }
 

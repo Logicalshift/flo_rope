@@ -163,6 +163,49 @@ fn bulk_construction_report(count: usize) {
     drop(black_box(rope));
 }
 
+fn streaming_construction_report(count: usize) {
+    let baseline = live();
+    reset_peak();
+
+    // Generate cells on demand so the input itself requires no giant allocation.
+    let mut next = 0u64;
+    let count_u64 = count as u64;
+    let stream = std::iter::from_fn(move || {
+        if next < count_u64 {
+            let value = next;
+            next += 1;
+            Some(value)
+        } else {
+            None
+        }
+    });
+
+    let start = Instant::now();
+    let rope = AttributedRope::<u64, ()>::from(stream);
+    let construction_time = start.elapsed();
+
+    let final_live = live() - baseline;
+    let peak_allocated = peak() - baseline;
+    let checksum = rope.read_cells(0..count).map(|value| *value).sum::<u64>();
+
+    println!("\nstreaming construction: {count} u64 cells");
+    println!(
+        "  final live {:>9} B ({:>8.3} MiB), peak {:>9} B ({:>8.3} MiB), peak/final {:.3}x",
+        final_live,
+        mib(final_live),
+        peak_allocated,
+        mib(peak_allocated),
+        peak_allocated as f64 / final_live as f64
+    );
+    println!(
+        "  construction time {:?}; checksum {}",
+        construction_time,
+        black_box(checksum)
+    );
+
+    drop(black_box(rope));
+}
+
 fn main() {
     println!("AttributedRope requested-allocation benchmarks (not RSS)");
     println!(
@@ -173,5 +216,6 @@ fn main() {
     retention_report(4_000);
     for count in [1_000_000, 4_000_000] {
         bulk_construction_report(count);
+        streaming_construction_report(count);
     }
 }

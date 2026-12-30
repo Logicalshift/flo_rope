@@ -455,16 +455,39 @@ fn unequal_attribute_values() {
 }
 
 #[test]
-fn from_caps_leaf_sizes_at_boundaries() {
+fn from_builds_bounded_leaves_at_boundaries() {
     for cell_count in [0, 1, MAX_LEAF_LENGTH - 1, MAX_LEAF_LENGTH, MAX_LEAF_LENGTH + 1,
                        MAX_LEAF_LENGTH * 2, MAX_LEAF_LENGTH * 2 + 1] {
         let cells = (0..cell_count).collect::<Vec<_>>();
-        let rope  = AttributedRope::<_, ()>::from(cells.clone());
 
+        reset_cap_leaf_size_calls();
+        let rope = AttributedRope::<_, ()>::from(cells.clone());
+
+        assert_eq!(cap_leaf_size_calls(), 0, "Construction used the oversized-leaf capping path");
         let expected_leaves = if cell_count == 0 { 1 } else { 1 + (cell_count - 1) / MAX_LEAF_LENGTH };
         assert_eq!(rope.leaf_count(), expected_leaves, "Unexpected leaf count for {} cells", cell_count);
         assert_leaf_sizes(&rope);
         assert!(rope.read_cells(0..cell_count).cloned().collect::<Vec<_>>() == cells);
+    }
+}
+
+#[test]
+fn from_streams_unknown_size_input_into_bounded_chunks() {
+    for cell_count in [MAX_LEAF_LENGTH * 2, MAX_LEAF_LENGTH * 2 + 3] {
+        let expected = (0..cell_count).collect::<Vec<_>>();
+        let mut values = expected.clone().into_iter();
+        let stream = std::iter::from_fn(move || values.next());
+
+        reset_cap_leaf_size_calls();
+        let rope = AttributedRope::<_, ()>::from(stream);
+
+        let expected_leaves = 1 + (cell_count - 1) / MAX_LEAF_LENGTH;
+        let expected_depth = (usize::BITS - (expected_leaves - 1).leading_zeros()) as usize;
+        assert_eq!(cap_leaf_size_calls(), 0);
+        assert_eq!(rope.leaf_count(), expected_leaves);
+        assert_eq!(rope.depth(), expected_depth);
+        assert_leaf_sizes(&rope);
+        assert!(rope.read_cells(0..rope.len()).cloned().collect::<Vec<_>>() == expected);
     }
 }
 
