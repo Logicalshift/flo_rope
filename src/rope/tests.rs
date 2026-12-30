@@ -274,7 +274,8 @@ fn append_at_middle_of_attribute_range() {
 
 #[test]
 fn append_at_end_of_attribute_range() {
-    // If replace() is called at a point that is between two ranges, we take the attributes from the left rather than the right
+    // An empty replacement has no first replaced cell; retain the existing left-hand
+    // inheritance rule for insertions at a boundary.
     let mut rope = AttributedRope::<_, i64>::from(vec![1, 2, 3, 4, 5, 6, 7, 8]);
 
     assert!(rope.len() == 8);
@@ -291,7 +292,8 @@ fn append_at_end_of_attribute_range() {
 
 #[test]
 fn replace_at_end_of_attribute_range() {
-    // If replace() is called at a point that is between two ranges, we take the attributes from the left rather than the right
+    // A non-empty replacement inherits attributes from its first replaced cell, which is
+    // in the range to the right when the replacement starts at an attribute boundary.
     let mut rope = AttributedRope::<_, i64>::from(vec![1, 2, 3, 4, 5, 6, 7, 8]);
 
     assert!(rope.len() == 8);
@@ -302,7 +304,8 @@ fn replace_at_end_of_attribute_range() {
     assert!(rope.read_cells(0..rope.len()).cloned().collect::<Vec<_>>() == vec![1,2,3,9,10,11,12]);
 
     assert!(rope.read_attributes(0) == (&0, 0..3));
-    assert!(rope.read_attributes(3) == (&2, 3..7));
+    assert!(rope.read_attributes(3) == (&2, 3..5));
+    assert!(rope.read_attributes(5) == (&0, 5..7));
 }
 
 #[test]

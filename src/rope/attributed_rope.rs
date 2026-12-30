@@ -699,6 +699,67 @@ where
     }
 
     ///
+    /// Replaces cells, optionally inheriting attributes from the first replaced cell.
+    ///
+    /// `find_leaf` chooses the left leaf at a boundary, which is useful for insertions but
+    /// means that a non-empty replacement can otherwise inherit attributes from the cell
+    /// before the replacement range. When `inherit_first_replaced_cell` is set, move to the
+    /// leaf containing the first replaced cell before doing the replacement.
+    ///
+    fn replace_with_inheritance<NewCells: Iterator<Item=Cell>>(
+        &mut self, 
+        range:                          Range<usize>, 
+        new_cells:                      NewCells,
+        inherit_first_replaced_cell:    bool
+    ) {
+        // Find the replacement position
+        let (mut leaf_offset, mut leaf_node) = self.find_leaf(range.start);
+
+        if inherit_first_replaced_cell && range.start < range.end {
+            // A non-empty range starts in the leaf to the right when find_leaf returns a
+            // leaf ending at range.start. Skip empty leaves as they contain no replaced cell.
+            loop {
+                let leaf_end = leaf_offset + self.nodes[leaf_node.idx()].len();
+                if range.start != leaf_end {
+                    break;
+                }
+
+                match self.next_leaf_to_the_right(leaf_node) {
+                    Some(next_leaf) => {
+                        leaf_offset = leaf_end;
+                        leaf_node   = next_leaf;
+                    }
+                    None => break,
+                }
+            }
+        }
+
+        // Split the leaf node if necessary (ie, if we need to insert cells more than SPLIT_LENGTH cells before the end)
+        let position_in_leaf = range.start - leaf_offset;
+        if self.nodes[leaf_node.idx()].len()-position_in_leaf > SPLIT_LENGTH {
+            // Split the leaf node
+            let lhs_idx = self.split(leaf_node, position_in_leaf);
+
+            if inherit_first_replaced_cell && range.start < range.end {
+                // Use the leaf returned by split directly. A fresh find_leaf can select
+                // an earlier leaf when the split is at the start of a boundary leaf.
+                // Both halves have the same attributes, so the LHS is suitable here.
+                leaf_node = lhs_idx;
+            } else {
+                // Preserve the left-hand insertion behavior for empty ranges and the
+                // explicit-attribute replacement path.
+                let (new_leaf_offset, new_leaf_node) = self.find_leaf(range.start);
+                debug_assert!(leaf_offset == new_leaf_offset);
+                leaf_node   = new_leaf_node;
+                leaf_offset = new_leaf_offset;
+            }
+        }
+
+        // Delegate the replacement to replace_leaf
+        self.replace_leaf(range, leaf_offset, leaf_node, new_cells);
+    }
+
+    ///
     /// Reads the cell values for a range in this rope
     ///
     pub fn read_cells<'a>(&'a self, range: Range<usize>) -> AttributedRopeIterator<'a, Cell, Attribute> {
@@ -1053,24 +1114,7 @@ where
     /// as the attributes that were applied to the first cell in the replacement range
     ///
     fn replace<NewCells: IntoIterator<Item=Self::Cell>>(&mut self, range: Range<usize>, new_cells: NewCells) {
-        // Find the replacement position
-        let (mut leaf_offset, mut leaf_node) = self.find_leaf(range.start);
-
-        // Split the leaf node if necessary (ie, if we need to insert cells more than SPLIT_LENGTH cells before the end)
-        let position_in_leaf = range.start - leaf_offset;
-        if self.nodes[leaf_node.idx()].len()-position_in_leaf > SPLIT_LENGTH {
-            // Split the leaf node
-            self.split(leaf_node, position_in_leaf);
-
-            // Pick the new leaf node to add to (TODO: the leaf node becomes a branch, we can select the LHS as it'll have the same offset)
-            let (new_leaf_offset, new_leaf_node) = self.find_leaf(range.start);
-            debug_assert!(leaf_offset == new_leaf_offset);
-            leaf_node   = new_leaf_node;
-            leaf_offset = new_leaf_offset;
-        }
-
-        // Delegate the replacement to replace_leaf
-        self.replace_leaf(range, leaf_offset, leaf_node, new_cells.into_iter());
+        self.replace_with_inheritance(range, new_cells.into_iter(), true);
     }
 
     ///
@@ -1153,7 +1197,7 @@ where
         if (&**leaf_attributes).eq(&new_attributes) {
             // Attributes are unchanged for this node
             // TODO: a small optimisation would be to avoid searching for the node again in this step
-            self.replace(range, new_cells);
+            self.replace_with_inheritance(range, new_cells.into_iter(), false);
         } else if leaf_offset == range.start && leaf_node.len() < range.len() {
             // Leaf node has different attributes but the entire node is covered, so we can just replace the attributes of the existing node
 
@@ -1165,7 +1209,7 @@ where
 
             // Replace contents
             // TODO: same optimisation as before
-            self.replace(range, new_cells);
+            self.replace_with_inheritance(range, new_cells.into_iter(), false);
         } else {
             // Create a blank node and insert the attributes there
             let empty_node_idx = self.insert_blank_node(leaf_node_idx, range.start - leaf_offset);
