@@ -102,8 +102,8 @@ where
     #[cfg(test)]
     fn verify_tree(&self, why: &'static str) { 
         // Every empty node must be in the free nodes list
-        for node_idx in 0..u32::try_from(self.nodes.len()).unwrap() {
-            if let RopeNode::Empty = &self.nodes[node_idx as usize] {
+        for node_idx in 0..self.nodes.len() {
+            if let RopeNode::Empty = &self.nodes[node_idx] {
                 assert!(self.free_nodes.contains(&RopeNodeIndex::new(node_idx)), "Empty node not in free list: {}", why);
             }
         }
@@ -165,7 +165,7 @@ where
             // Create a new node
             let free_node = self.nodes.len();
             self.nodes.push(node);
-            RopeNodeIndex::new(free_node.try_into().unwrap())
+            RopeNodeIndex::new(free_node)
         }
     }
 
@@ -1104,7 +1104,7 @@ where
             let (cells, attributes) = leaves.next().unwrap();
 
             nodes.push(RopeNode::Leaf(None, cells, attributes));
-            RopeNodeIndex::new((nodes.len()-1).try_into().unwrap())
+            RopeNodeIndex::new(nodes.len()-1)
         } else {
             // Build the left and right subtrees from consecutive halves of the leaves
             let left_leaf_count  = leaf_count/2;
@@ -1122,7 +1122,7 @@ where
                 parent: None
             }));
 
-            let branch_idx = RopeNodeIndex::new((nodes.len()-1).try_into().unwrap());
+            let branch_idx = RopeNodeIndex::new(nodes.len()-1);
 
             // The children of the new branch now have this node as their parent
             Self::set_node_parent(nodes, left_idx, branch_idx);

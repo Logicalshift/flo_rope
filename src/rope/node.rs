@@ -9,24 +9,34 @@ use serde::{Deserialize, Serialize};
 ///
 /// Describes a node index
 ///
+#[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Debug)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct RopeNodeIndex(u32);
 
 impl RopeNodeIndex {
-    pub fn new(idx: u32) -> Self {
-        RopeNodeIndex(idx)
+    /// Converts a vector index to a node index, rejecting indexes that cannot
+    /// be represented by the u32 node representation.
+    ///
+    /// Keeping the check here, rather than at each call site, lets the hot
+    /// path inline to a single comparison followed by a truncating cast. The
+    /// cast is safe because of the preceding check.
+    #[inline]
+    pub fn new(idx: usize) -> Self {
+        assert!(idx <= u32::MAX as usize, "Rope node index exceeds u32::MAX");
+        RopeNodeIndex(idx as u32)
     }
 
+    #[inline]
     pub fn idx(self) -> usize {
-        self.into()
+        self.0 as usize
     }
 }
 
-impl Into<usize> for RopeNodeIndex {
-    fn into(self) -> usize {
-        let RopeNodeIndex(idx) = self;
-        idx as _
+impl From<RopeNodeIndex> for usize {
+    #[inline]
+    fn from(idx: RopeNodeIndex) -> usize {
+        idx.0 as usize
     }
 }
 
