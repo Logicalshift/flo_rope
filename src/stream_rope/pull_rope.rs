@@ -246,7 +246,7 @@ where
                     self.changes.insert(change_idx, RopePendingChange {
                         original_range:     original_start..original_end,
                         new_range:          remaining_range.start..(remaining_range.start+remaining_length),
-                        changed_attributes: false
+                        changed_attributes: attribute_change
                     });
 
                     // New change is entirely within the existing gap
@@ -326,19 +326,27 @@ where
         let mut pending_changes = vec![];
         mem::swap(&mut self.changes, &mut pending_changes);
 
-        // Merge adjacent changes that are contiguous in both the original and new rope when one
-        // of them has changed attributes. Attribute runs can span the boundary between two
+        // Merge adjacent changes that are contiguous in both the original and new rope when they
+        // belong to the same attribute run. Attribute runs can span the boundary between two
         // changes, so they must be treated as a single region when reading the attributes back
-        // (otherwise the run is split incorrectly). Merging is safe because the merged region is
-        // contiguous in both ropes, so replacing it as a whole has the same effect as replacing
-        // its parts.
+        // (otherwise the run is split incorrectly and the later part inherits the wrong
+        // attributes when the actions are applied). Merging is safe because the merged region is
+        // contiguous in both ropes and shares one attribute run, so replacing it as a whole has
+        // the same effect as replacing its parts.
         let mut merged_changes: Vec<RopePendingChange> = vec![];
         for change in pending_changes {
             if let Some(last_change) = merged_changes.last_mut() {
-                if (last_change.changed_attributes || change.changed_attributes)
-                    && last_change.original_range.end == change.original_range.start
-                    && last_change.new_range.end == change.new_range.start
-                {
+                let contiguous = last_change.original_range.end == change.original_range.start
+                    && last_change.new_range.end == change.new_range.start;
+
+                // The change belongs to the same attribute run if it explicitly changed the
+                // attributes, or if the run in the rope spans the whole merged region.
+                let same_run = contiguous && {
+                    let (_, run) = self.rope.read_attributes(last_change.new_range.start);
+                    run.end >= change.new_range.end
+                };
+
+                if contiguous && (last_change.changed_attributes || change.changed_attributes || same_run) {
                     last_change.original_range.end  = change.original_range.end;
                     last_change.new_range.end       = change.new_range.end;
                     last_change.changed_attributes  = last_change.changed_attributes || change.changed_attributes;
@@ -360,29 +368,32 @@ where
                 if change.changed_attributes && change.new_range.len() > 0 {
                     // Replace the cells and attributes in this range
 
-                    // Usually the attribute will cover the whole range but it's possible to create multiple attributes in a range via several updates: we work backwards until we've covered the entire range
-                    let mut original_range  = change.original_range;
-                    let new_range           = change.new_range;
-                    let mut end_pos         = new_range.end;
-                    let mut changes         = vec![];
+                    // Usually the attribute covers the whole range but it's possible to create
+                    // multiple attributes in a range via several updates. Collect the runs by
+                    // walking forwards from the start of the range: `read_attributes` reports the
+                    // extent of the run from the supplied position onwards, so starting at the
+                    // range start finds each full run (which may span several leaves).
+                    let mut runs = vec![];
+                    let mut pos  = change.new_range.start;
 
-                    loop {
-                        // Read the attributes at the current end position
-                        let (attribute, attribute_range)    = self.rope.read_attributes(end_pos-1);
-                        let start_pos                       = new_range.start.max(attribute_range.start);
-                        let valid_range                     = start_pos..end_pos;
-                        let new_cells                       = self.read_cells(valid_range).cloned().collect();
+                    while pos < change.new_range.end {
+                        let (attribute, attribute_range) = self.rope.read_attributes(pos);
+                        let end = attribute_range.end.min(change.new_range.end);
+                        runs.push((pos..end, attribute.clone()));
+                        pos = end;
+                    }
 
-                        changes.push(RopeAction::ReplaceAttributes(original_range.clone(), new_cells, attribute.clone()));
+                    // Generate the actions working backwards so that earlier actions do not
+                    // invalidate the original coordinates used by later ones. The final run
+                    // replaces the whole original range; the runs before it are inserted at its
+                    // start.
+                    let mut original_range = change.original_range.clone();
+                    let mut changes        = vec![];
 
-                        // Stop once we reach the start of the changed range
-                        if start_pos <= new_range.start { break; }
-
-                        // Make the next change an insertion at the beginning of the range
-                        original_range                      = original_range.start..original_range.start;
-
-                        // Continue searching for attributes from the point we reached
-                        end_pos                             = start_pos;
+                    for (run, attribute) in runs.into_iter().rev() {
+                        let new_cells = self.read_cells(run).cloned().collect();
+                        changes.push(RopeAction::ReplaceAttributes(original_range.clone(), new_cells, attribute));
+                        original_range = original_range.start..original_range.start;
                     }
 
                     changes
