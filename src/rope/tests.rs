@@ -306,6 +306,35 @@ fn replace_at_end_of_attribute_range() {
 }
 
 #[test]
+fn replace_at_attribute_boundary_after_split_uses_first_replaced_cell_attributes() {
+    let mut rope = AttributedRope::<_, i64>::from((0..80).collect::<Vec<_>>());
+    rope.set_attributes(0..40, 10);
+    rope.set_attributes(40..80, 20);
+
+    // The right-hand leaf is larger than SPLIT_LENGTH, so this exercises the split path
+    // as well as the boundary leaf selection.
+    rope.replace(40..41, vec![99]);
+
+    assert!(rope.read_cells(40..41).cloned().collect::<Vec<_>>() == vec![99]);
+    assert!(rope.read_attributes(39) == (&10, 0..40));
+    assert!(rope.read_attributes(40) == (&20, 40..80));
+}
+
+#[test]
+fn replace_attributes_at_boundary_keeps_explicit_attributes() {
+    let mut rope = AttributedRope::<_, i64>::from(vec![1, 2, 3, 4]);
+    rope.set_attributes(0..2, 10);
+
+    // The left leaf already has attribute 10, but the first replaced cell has attribute 0.
+    // ReplaceAttributes must still apply its explicit attribute rather than inheriting 0.
+    rope.replace_attributes(2..3, vec![9], 10);
+
+    assert!(rope.read_cells(0..4).cloned().collect::<Vec<_>>() == vec![1, 2, 9, 4]);
+    assert!(rope.read_attributes(2) == (&10, 0..3));
+    assert!(rope.read_attributes(3) == (&0, 3..4));
+}
+
+#[test]
 fn insert_after_deleting_all_inherits_deleted_attribute() {
     // Quirk: attributes are taken from the cell to the left of the replacement point. When the
     // rope has been emptied, the value should be the default attribute (there is no cell to the
