@@ -31,6 +31,12 @@ fn distinct_rope(count: usize) -> AttributedRope<u64, u64> {
     rope
 }
 
+fn fragmented_rope(count: usize) -> AttributedRope<u64, u64> {
+    let mut rope = distinct_rope(count);
+    rope.set_attributes(0..count, 7);
+    rope
+}
+
 fn sum_cells(rope: &AttributedRope<u64, impl PartialEq + Clone + Default>, count: usize) -> u64 {
     rope.read_cells(0..count).map(|value| *value).sum()
 }
@@ -179,6 +185,41 @@ fn bench_rebalance(criterion: &mut Criterion) {
     group.finish();
 }
 
+fn bench_rebalance_and_compact(criterion: &mut Criterion) {
+    const COUNT: usize = 2_000;
+
+    let mut group = criterion.benchmark_group("rebalance_and_compact");
+    group.throughput(Throughput::Elements(COUNT as u64));
+
+    let fragmented = fragmented_rope(COUNT);
+    let mut compacted = fragmented.clone();
+    compacted.rebalance_and_compact();
+
+    for (name, template) in [("fragmented", fragmented), ("already_compacted", compacted)] {
+        group.bench_with_input(
+            BenchmarkId::new(name, COUNT),
+            &template,
+            |bencher, template| {
+                bencher.iter_custom(|iterations| {
+                    let mut total = Duration::ZERO;
+
+                    for _ in 0..iterations {
+                        let mut rope = template.clone();
+                        let start = Instant::now();
+                        rope.rebalance_and_compact();
+                        total += start.elapsed();
+                        drop(black_box(rope));
+                    }
+
+                    total
+                });
+            },
+        );
+    }
+
+    group.finish();
+}
+
 fn bench_point_reads(criterion: &mut Criterion) {
     const COUNT: usize = 2_000;
     const LOOKUPS: usize = 500;
@@ -231,13 +272,18 @@ fn bench_attribute_extents(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("read_attribute_extent");
 
     for count in [500, 1_000, 2_000, 4_000] {
-        // All leaves now have equal attributes, but the unbalanced rope remains fragmented.
-        let mut fragmented = distinct_rope(count);
-        fragmented.set_attributes(0..count, 7);
+        // Structural rebalancing preserves the fragments; compaction coalesces them.
+        let fragmented = fragmented_rope(count);
         let mut rebalanced = fragmented.clone();
         rebalanced.rebalance();
+        let mut compacted = fragmented.clone();
+        compacted.rebalance_and_compact();
 
-        for (name, rope) in [("fragmented", fragmented), ("rebalanced", rebalanced)] {
+        for (name, rope) in [
+            ("fragmented", fragmented),
+            ("rebalanced", rebalanced),
+            ("compacted", compacted),
+        ] {
             group.bench_with_input(BenchmarkId::new(name, count), &rope, |bencher, rope| {
                 bencher.iter(|| {
                     let (attribute, extent) = rope.read_attributes(0);
@@ -348,6 +394,7 @@ fn main() {
     bench_append_same_attribute(&mut criterion);
     bench_delete_all(&mut criterion);
     bench_rebalance(&mut criterion);
+    bench_rebalance_and_compact(&mut criterion);
     bench_point_reads(&mut criterion);
     bench_full_scans(&mut criterion);
     bench_attribute_extents(&mut criterion);

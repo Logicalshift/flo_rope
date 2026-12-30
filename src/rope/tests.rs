@@ -525,12 +525,12 @@ fn joining_leaves_caps_the_result() {
 }
 
 #[test]
-fn rebalance_caps_merged_attribute_runs() {
+fn rebalance_and_compact_caps_merged_attribute_runs() {
     let cell_count = MAX_LEAF_LENGTH * 4 + 3;
     let cells      = (0..cell_count).collect::<Vec<_>>();
     let mut rope   = AttributedRope::<_, ()>::from(cells.clone());
 
-    rope.rebalance();
+    rope.rebalance_and_compact();
 
     let expected_leaves = 1 + (cell_count - 1) / MAX_LEAF_LENGTH;
     assert_eq!(rope.leaf_count(), expected_leaves);
@@ -550,6 +550,19 @@ fn rebalance_empty_rope() {
     assert!(rope.read_cells(0..0).count() == 0);
 
     // The rope should still be usable after rebalancing
+    rope.replace(0..0, vec![1, 2, 3]);
+    assert!(rope.read_cells(0..3).cloned().collect::<Vec<_>>() == vec![1, 2, 3]);
+}
+
+#[test]
+fn rebalance_and_compact_empty_rope() {
+    let mut rope = AttributedRope::<u8, i64>::new();
+
+    rope.rebalance_and_compact();
+
+    assert_eq!(rope.len(), 0);
+    assert_eq!(rope.read_cells(0..0).count(), 0);
+
     rope.replace(0..0, vec![1, 2, 3]);
     assert!(rope.read_cells(0..3).cloned().collect::<Vec<_>>() == vec![1, 2, 3]);
 }
@@ -606,24 +619,54 @@ fn rebalance_balances_a_degenerate_tree() {
 }
 
 #[test]
-fn rebalance_combines_adjacent_runs_with_matching_attributes() {
-    let mut rope = AttributedRope::<_, ()>::from(vec![1, 2, 3, 4, 5, 6, 7, 8]);
+fn rebalance_preserves_adjacent_leaves_with_matching_attributes() {
+    let mut rope = AttributedRope::<i32, i32>::from(vec![1, 2, 3, 4, 5, 6, 7, 8]);
 
-    rope.split_at(1);
-    rope.split_at(2);
-    rope.split_at(3);
-    rope.split_at(4);
-    rope.split_at(5);
-    rope.split_at(6);
-    rope.split_at(7);
+    // Create equal-valued attributes with distinct Arc allocations in every leaf
+    for pos in 0..8 {
+        rope.set_attributes(pos..pos+1, 7);
+    }
 
-    assert!(rope.leaf_count() == 8);
+    assert_eq!(rope.leaf_count(), 8);
+    let cell_ptrs = (0..8)
+        .map(|pos| rope.read_cells(pos..pos+1).next().unwrap() as *const i32)
+        .collect::<Vec<_>>();
+    let attribute_ptrs = (0..8)
+        .map(|pos| rope.read_attributes(pos).0 as *const i32)
+        .collect::<Vec<_>>();
 
     rope.rebalance();
 
-    // All the cells share the same attributes, so they are combined into a single run
-    assert!(rope.leaf_count() == 1, "Adjacent runs with the same attributes should be merged");
-    assert!(rope.depth() == 0);
+    // Structural rebalancing must not coalesce leaves, even when their attributes match
+    assert_eq!(rope.leaf_count(), 8);
+    assert!(rope.depth() <= 3);
+    let new_cell_ptrs = (0..8)
+        .map(|pos| rope.read_cells(pos..pos+1).next().unwrap() as *const i32)
+        .collect::<Vec<_>>();
+    assert_eq!(new_cell_ptrs, cell_ptrs, "Structural rebalancing replaced a leaf allocation");
+    let new_attribute_ptrs = (0..8)
+        .map(|pos| rope.read_attributes(pos).0 as *const i32)
+        .collect::<Vec<_>>();
+    assert_eq!(new_attribute_ptrs, attribute_ptrs, "Structural rebalancing replaced an attribute allocation");
+
+    assert!(rope.read_cells(0..8).cloned().collect::<Vec<_>>() == vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    assert!(rope.read_attributes(0) == (&7, 0..8));
+}
+
+#[test]
+fn rebalance_and_compact_combines_adjacent_runs_with_matching_attributes() {
+    let mut rope = AttributedRope::<_, ()>::from(vec![1, 2, 3, 4, 5, 6, 7, 8]);
+
+    for pos in 1..8 {
+        rope.split_at(pos);
+    }
+
+    assert_eq!(rope.leaf_count(), 8);
+
+    rope.rebalance_and_compact();
+
+    assert_eq!(rope.leaf_count(), 1, "Adjacent runs with the same attributes should be merged");
+    assert_eq!(rope.depth(), 0);
 
     assert!(rope.read_cells(0..8).cloned().collect::<Vec<_>>() == vec![1, 2, 3, 4, 5, 6, 7, 8]);
     assert!(rope.read_attributes(0) == (&(), 0..8));
@@ -756,7 +799,7 @@ fn rebalance_collects_runs_in_linear_time_on_a_degenerate_tree() {
 }
 
 #[test]
-fn rebalance_reuses_a_leaf_that_is_already_a_complete_run() {
+fn rebalance_and_compact_reuses_a_leaf_that_is_already_a_complete_run() {
     let mut cells = Vec::with_capacity(100);
     cells.extend(0..37u64);
 
@@ -768,7 +811,7 @@ fn rebalance_reuses_a_leaf_that_is_already_a_complete_run() {
         _ => panic!("Expected a single leaf"),
     };
 
-    rope.rebalance();
+    rope.rebalance_and_compact();
 
     let (new_cell_ptr, new_cell_capacity, new_attribute_ptr) = match &rope.nodes[0] {
         RopeNode::Leaf(_, cells, attributes) => {
@@ -864,7 +907,7 @@ fn leaf_cap_random_edits_match_model() {
         } else {
             let start = next_random() % (model.len() + 1);
             let end = start + next_random() % (model.len() - start + 1);
-            let action = next_random() % 4;
+            let action = next_random() % 5;
 
             match action {
                 0 | 1 => {
@@ -900,7 +943,8 @@ fn leaf_cap_random_edits_match_model() {
                     }
                 }
 
-                _ => rope.rebalance(),
+                3 => rope.rebalance(),
+                _ => rope.rebalance_and_compact(),
             }
         }
 

@@ -776,7 +776,7 @@ where
     }
 
     ///
-    /// Rebuilds the tree of this rope so that it is balanced
+    /// Rebuilds the tree of this rope so that it is balanced, without compacting attribute runs
     ///
     /// Editing a rope can leave its tree in a very unbalanced state: repeatedly inserting or
     /// deleting at one end of the rope, for example, builds something closer to a linked list
@@ -784,30 +784,50 @@ where
     /// balanced binary tree, so that the depth of the tree is proportional to the logarithm of
     /// the number of leaves it contains.
     ///
-    /// The contents of the rope are not changed: the sequence of cells and the attributes
-    /// attached to them are preserved exactly. Neighbouring runs that share the same attributes
-    /// may be combined as a side-effect of rebuilding the tree, subject to the maximum leaf size.
+    /// This only changes the tree topology. Non-empty leaves are reused as-is, preserving their
+    /// cell allocations, capacities, boundaries, and attribute Arcs. Adjacent leaves are not
+    /// combined even when their attributes compare equal, and no cells are visited or moved.
+    /// Empty leaves are discarded. The running time is O(L), where L is the number of leaves.
     ///
-    /// Runs that need to be combined or split may have their cells moved; leaves that already
-    /// form complete bounded runs are reused without copying. This routine is intended to be
-    /// called manually, for example after performing a large batch of edits.
+    /// Use `rebalance_and_compact` to also combine adjacent equal-attribute runs and split oversized runs.
     ///
     pub fn rebalance(&mut self) {
-        // Take the old nodes so the cells and attribute Arcs can be moved into the new tree
-        let mut old_nodes   = mem::take(&mut self.nodes);
-        let runs            = Self::take_runs(&mut old_nodes, self.root_node_idx);
-        let run_count       = runs.len();
+        // Take the old nodes so the leaves and attribute Arcs can be moved into the new tree
+        let mut old_nodes = mem::take(&mut self.nodes);
+        let leaves        = Self::take_leaves(&mut old_nodes, self.root_node_idx);
 
-        // Rebuild the nodes as a balanced tree
-        let mut nodes = vec![];
+        self.rebuild_balanced(leaves, "post-rebalance");
+    }
 
-        let root_node_idx = if run_count == 0 {
+    ///
+    /// Combines adjacent leaves with matching attributes and splits runs into bounded leaves
+    ///
+    /// Unlike `rebalance`, this operation may move cells and replace their allocations. Complete
+    /// bounded runs are reused where possible. The resulting leaves are arranged in a balanced
+    /// tree, and the sequence of cells and their effective attributes are preserved.
+    ///
+    pub fn rebalance_and_compact(&mut self) {
+        let mut old_nodes = mem::take(&mut self.nodes);
+        let leaves        = Self::take_leaves(&mut old_nodes, self.root_node_idx);
+        let runs          = Self::combine_runs(leaves);
+
+        self.rebuild_balanced(runs, "post-run-compaction");
+    }
+
+    ///
+    /// Replaces the node arena with a balanced tree containing the supplied leaves in order
+    ///
+    fn rebuild_balanced(&mut self, leaves: Vec<(Vec<Cell>, Arc<Attribute>)>, why: &'static str) {
+        let leaf_count = leaves.len();
+        let mut nodes  = vec![];
+
+        let root_node_idx = if leaf_count == 0 {
             // Empty ropes are represented by a single empty leaf node with the default attributes
             nodes.push(RopeNode::Leaf(None, vec![], Arc::new(Attribute::default())));
             RopeNodeIndex(0)
         } else {
-            let mut runs = runs.into_iter();
-            Self::build_balanced_tree(&mut runs, run_count, &mut nodes)
+            let mut leaves = leaves.into_iter();
+            Self::build_balanced_tree(&mut leaves, leaf_count, &mut nodes)
         };
 
         // Replace the tree, discarding all of the old nodes
@@ -815,15 +835,13 @@ where
         self.root_node_idx  = root_node_idx;
         self.free_nodes     = vec![];
 
-        self.verify_tree("post-rebalance");
+        self.verify_tree(why);
     }
 
     ///
-    /// Takes the non-empty leaves from a tree in order and combines adjacent leaves with matching
-    /// attributes, splitting the result into leaves no larger than `MAX_LEAF_LENGTH`. Cells are moved,
-    /// not cloned, and the resulting chunks share their attribute Arcs.
+    /// Takes the non-empty leaves from a tree in order without combining or splitting them
     ///
-    fn take_runs(nodes: &mut [RopeNode<Cell, Attribute>], root_node_idx: RopeNodeIndex) -> Vec<(Vec<Cell>, Arc<Attribute>)> {
+    fn take_leaves(nodes: &mut [RopeNode<Cell, Attribute>], root_node_idx: RopeNodeIndex) -> Vec<(Vec<Cell>, Arc<Attribute>)> {
         // An explicit stack avoids recursion on degenerate trees. Push right before left so the
         // leaves are taken in rope order.
         let mut leaves  = vec![];
@@ -846,7 +864,7 @@ where
             }
         }
 
-        Self::combine_runs(leaves)
+        leaves
     }
 
     ///
@@ -938,24 +956,24 @@ where
     }
 
     ///
-    /// Builds a balanced tree by consuming (cells, attributes) runs in order, appending the nodes
+    /// Builds a balanced tree by consuming (cells, attributes) leaves in order, appending the nodes
     /// to `nodes` and returning the index of the root of the resulting tree
     ///
-    fn build_balanced_tree(runs: &mut std::vec::IntoIter<(Vec<Cell>, Arc<Attribute>)>, run_count: usize, nodes: &mut Vec<RopeNode<Cell, Attribute>>) -> RopeNodeIndex {
-        assert!(run_count > 0, "Cannot build a balanced tree with no runs");
+    fn build_balanced_tree(leaves: &mut std::vec::IntoIter<(Vec<Cell>, Arc<Attribute>)>, leaf_count: usize, nodes: &mut Vec<RopeNode<Cell, Attribute>>) -> RopeNodeIndex {
+        assert!(leaf_count > 0, "Cannot build a balanced tree with no leaves");
 
-        if run_count == 1 {
+        if leaf_count == 1 {
             // The final node is a leaf
-            let (cells, attributes) = runs.next().unwrap();
+            let (cells, attributes) = leaves.next().unwrap();
 
             nodes.push(RopeNode::Leaf(None, cells, attributes));
             RopeNodeIndex(nodes.len()-1)
         } else {
-            // Build the left and right subtrees from consecutive halves of the runs
-            let left_run_count  = run_count/2;
-            let right_run_count = run_count-left_run_count;
-            let left_idx        = Self::build_balanced_tree(runs, left_run_count, nodes);
-            let right_idx       = Self::build_balanced_tree(runs, right_run_count, nodes);
+            // Build the left and right subtrees from consecutive halves of the leaves
+            let left_leaf_count  = leaf_count/2;
+            let right_leaf_count = leaf_count-left_leaf_count;
+            let left_idx         = Self::build_balanced_tree(leaves, left_leaf_count, nodes);
+            let right_idx        = Self::build_balanced_tree(leaves, right_leaf_count, nodes);
 
             // Combine the two subtrees into a branch
             let length = nodes[left_idx.idx()].len() + nodes[right_idx.idx()].len();
