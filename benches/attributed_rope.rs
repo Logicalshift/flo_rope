@@ -1,10 +1,11 @@
 //! Timing benchmarks for the performance characteristics in `PERFORMANCE.md`.
 //!
 //! Run with `cargo bench --bench attributed_rope`. Compare the scaling between
-//! input sizes, not just absolute times: the append and unbalanced deletion groups
-//! currently expose superlinear growth, while rebalanced deletion is close to linear.
-//! Construction, rebalancing, and iteration groups protect existing behavior that
-//! already works or has different trade-offs from random-access performance.
+//! input sizes, not just absolute times: the append groups still expose superlinear
+//! growth. Multi-leaf deletion uses a post-order edit traversal on both balanced and
+//! degenerate trees, avoiding the old repeated ancestor walks. Construction,
+//! rebalancing, and iteration groups protect existing behavior that already works
+//! or has different trade-offs from random-access performance.
 
 use criterion::{BenchmarkId, Criterion, Throughput};
 use flo_rope::{AttributedRope, Rope, RopeMut};

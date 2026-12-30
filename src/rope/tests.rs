@@ -189,6 +189,113 @@ fn remove_middle() {
 }
 
 #[test]
+fn multi_leaf_replace_preserves_boundary_cells_and_inherited_attributes() {
+    let mut rope = AttributedRope::<_, usize>::from((0..8).collect::<Vec<_>>());
+    for cell in 0..8 {
+        rope.set_attributes(cell..(cell+1), cell + 1);
+    }
+
+    rope.replace(2..6, vec![42]);
+
+    assert!(rope.read_cells(0..rope.len()).cloned().collect::<Vec<_>>() == vec![0, 1, 42, 6, 7]);
+    for (pos, expected_attribute) in [1, 2, 3, 7, 8].into_iter().enumerate() {
+        let (attribute, extent) = rope.read_attributes(pos);
+        assert_eq!(*attribute, expected_attribute);
+        assert_eq!(extent, pos..(pos+1));
+    }
+}
+
+#[test]
+fn multi_leaf_replace_attributes_from_empty_insertion_leaf() {
+    let mut rope = AttributedRope::<_, usize>::from((0..8).collect::<Vec<_>>());
+    for cell in 0..8 {
+        rope.set_attributes(cell..(cell+1), cell + 1);
+    }
+
+    // Different attributes at a non-boundary start create an empty insertion leaf. The new
+    // traversal must consume new cells there while deleting the original range to its right.
+    rope.replace_attributes(2..6, vec![42], 9);
+
+    assert!(rope.read_cells(0..rope.len()).cloned().collect::<Vec<_>>() == vec![0, 1, 42, 6, 7]);
+    for (pos, expected_attribute) in [1, 2, 9, 7, 8].into_iter().enumerate() {
+        assert_eq!(*rope.read_attributes(pos).0, expected_attribute);
+    }
+}
+
+#[test]
+fn multi_leaf_replace_matches_model_for_all_small_ranges() {
+    for leaf_layout in 0..2 {
+        for balanced in [false, true] {
+            for explicit_attributes in [false, true] {
+                for start in 0..=8 {
+                    for end in start..=8 {
+                        for replacement_len in [0, 1, 3] {
+                            let mut rope = AttributedRope::<_, usize>::from((0..8).collect::<Vec<_>>());
+                            let mut model = (0..8).map(|cell| (cell, 0usize)).collect::<Vec<_>>();
+
+                            if leaf_layout == 0 {
+                                // One cell per leaf, initially degenerate before optional rebalancing.
+                                for cell in 0..8 {
+                                    rope.set_attributes(cell..(cell+1), cell + 1);
+                                    model[cell].1 = cell + 1;
+                                }
+                            } else {
+                                // Multi-cell boundary leaves exercise partial deletes at both ends.
+                                for (range_start, range_end, attribute) in [(0, 3, 1), (3, 6, 2), (6, 8, 3)] {
+                                    rope.set_attributes(range_start..range_end, attribute);
+                                    for cell in range_start..range_end {
+                                        model[cell].1 = attribute;
+                                    }
+                                }
+                            }
+
+                            if balanced {
+                                rope.rebalance();
+                            }
+
+                            let new_cells = (100..(100+replacement_len)).collect::<Vec<_>>();
+                            let attribute = if explicit_attributes {
+                                99
+                            } else if start < end {
+                                model[start].1
+                            } else if start == 0 {
+                                model[0].1
+                            } else {
+                                model[start-1].1
+                            };
+
+                            if explicit_attributes {
+                                rope.replace_attributes(start..end, new_cells.clone(), attribute);
+                            } else {
+                                rope.replace(start..end, new_cells.clone());
+                            }
+                            model.splice(start..end, new_cells.into_iter().map(|cell| (cell, attribute)));
+
+                            let context = format!("layout={leaf_layout}, balanced={balanced}, explicit={explicit_attributes}, range={start}..{end}, replacement_len={replacement_len}");
+                            assert_eq!(
+                                rope.read_cells(0..rope.len()).cloned().collect::<Vec<_>>(),
+                                model.iter().map(|(cell, _)| *cell).collect::<Vec<_>>(),
+                                "Cells differed for {context}"
+                            );
+
+                            for pos in 0..model.len() {
+                                let (actual_attribute, extent) = rope.read_attributes(pos);
+                                assert_eq!(*actual_attribute, model[pos].1, "Attribute differed at {pos} for {context}");
+
+                                assert!(extent.start <= pos && pos < extent.end && extent.end <= model.len(),
+                                    "Invalid extent {extent:?} at {pos} for {context}");
+                                assert!(model[extent.start..extent.end].iter().all(|(_, attribute)| *attribute == model[pos].1),
+                                    "Extent contained a different attribute at {pos} for {context}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn join_after_partial_split() {
     let mut rope = AttributedRope::<_, ()>::from(vec![1, 2, 3, 4, 5, 6, 7, 8]);
 
@@ -885,6 +992,28 @@ fn rebalance_and_compact_reuses_a_leaf_that_is_already_a_complete_run() {
     assert_eq!(new_cell_capacity, cell_capacity, "Rebalancing changed the cell capacity");
     assert_eq!(new_attribute_ptr, attribute_ptr, "Rebalancing replaced the attribute allocation");
     assert!(rope.read_cells(0..rope.len()).cloned().collect::<Vec<_>>() == (0..37u64).collect::<Vec<_>>());
+}
+
+#[test]
+fn multi_leaf_replace_visits_each_branch_once() {
+    const RUN_COUNT: usize = 64;
+
+    let mut rope = AttributedRope::<usize, usize>::new();
+    for cell in 0..RUN_COUNT {
+        let pos = rope.len();
+        rope.replace_attributes(pos..pos, vec![cell], cell);
+    }
+    assert_eq!(rope.depth(), RUN_COUNT - 1);
+
+    reset_edit_branch_visits();
+    rope.replace(0..RUN_COUNT, vec![]);
+
+    // A full binary tree with RUN_COUNT leaves has RUN_COUNT-1 branches. The post-order edit
+    // visits each once; the old per-leaf parent updates and joins revisit them quadratically.
+    assert_eq!(edit_branch_visits(), RUN_COUNT - 1);
+    assert_eq!(rope.len(), 0);
+    assert_eq!(rope.leaf_count(), 1);
+    assert_eq!(rope.read_attributes(0), (&0, 0..0));
 }
 
 #[test]

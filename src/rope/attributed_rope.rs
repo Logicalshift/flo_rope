@@ -33,8 +33,12 @@ pub(super) const MAX_LEAF_LENGTH: usize = 4096;
 std::thread_local! {
     /// Number of branch nodes visited by `find_leaf`, used to test algorithmic complexity
     static FIND_LEAF_BRANCH_VISITS: std::cell::Cell<usize> = std::cell::Cell::new(0);
+
     /// Number of calls to `cap_leaf_size`, used to test the large-insertion fast path
     static CAP_LEAF_SIZE_CALLS: std::cell::Cell<usize> = std::cell::Cell::new(0);
+    
+    /// Number of branch nodes visited by edit-specific tree and ancestor walks
+    static EDIT_BRANCH_VISITS: std::cell::Cell<usize> = std::cell::Cell::new(0);
 }
 
 #[cfg(test)]
@@ -55,6 +59,21 @@ pub(super) fn reset_cap_leaf_size_calls() {
 #[cfg(test)]
 pub(super) fn cap_leaf_size_calls() -> usize {
     CAP_LEAF_SIZE_CALLS.with(|calls| calls.get())
+}
+
+#[cfg(test)]
+fn record_edit_branch_visit() {
+    EDIT_BRANCH_VISITS.with(|visits| visits.set(visits.get() + 1));
+}
+
+#[cfg(test)]
+pub(super) fn reset_edit_branch_visits() {
+    EDIT_BRANCH_VISITS.with(|visits| visits.set(0));
+}
+
+#[cfg(test)]
+pub(super) fn edit_branch_visits() -> usize {
+    EDIT_BRANCH_VISITS.with(|visits| visits.get())
 }
 
 ///
@@ -502,6 +521,9 @@ where
 
         // Process the node and move to the parent
         while let Some(current_node) = next_node {
+            #[cfg(test)]
+            record_edit_branch_visit();
+
             match &self.nodes[current_node.idx()] {
                 RopeNode::Branch(branch) => { 
                     // Fetch the current length of the branch
@@ -670,6 +692,9 @@ where
             let mut parent_idx = *parent_idx;
 
             while let Some(branch_idx) = parent_idx {
+                #[cfg(test)]
+                record_edit_branch_visit();
+
                 if let RopeNode::Branch(branch) = &mut self.nodes[branch_idx.idx()] {
                     // Adjust the branch length according to this replacement
                     branch.length = ((branch.length as i64) + length_diff) as usize;
@@ -735,6 +760,9 @@ where
         let mut right_node_idx          = None;
 
         while let Some(parent_node_idx) = maybe_parent_node_idx {
+            #[cfg(test)]
+            record_edit_branch_visit();
+
             if let RopeNode::Branch(parent_branch) = &self.nodes[parent_node_idx.idx()] {
                 if left_node_idx == parent_branch.left {
                     // We can follow the RHS of the parent node to find the neighboring element
@@ -758,6 +786,9 @@ where
             let mut next_node = right_node_idx;
 
             while let RopeNode::Branch(branch) = &self.nodes[next_node.idx()] {
+                #[cfg(test)]
+                record_edit_branch_visit();
+
                 next_node = branch.left;
             }
 
@@ -765,6 +796,222 @@ where
         } else {
             None
         }
+    }
+
+    ///
+    /// Finishes a branch after its edited children have been processed. Empty children are
+    /// collapsed here, bottom-up, rather than by repeatedly joining leaves and walking parents.
+    ///
+    fn finish_replace_branch(
+        &mut self,
+        branch_node_idx: RopeNodeIndex,
+        left_result:     (RopeNodeIndex, usize),
+        right_result:    (RopeNodeIndex, usize)
+    ) -> (RopeNodeIndex, usize) {
+        let parent = match &self.nodes[branch_node_idx.idx()] {
+            RopeNode::Branch(branch) => branch.parent,
+            _                        => panic!("Replacement finish node was not a branch")
+        };
+
+        if left_result.1 > 0 && right_result.1 > 0 {
+            let length = left_result.1 + right_result.1;
+
+            match &mut self.nodes[branch_node_idx.idx()] {
+                RopeNode::Branch(branch) => {
+                    branch.left   = left_result.0;
+                    branch.right  = right_result.0;
+                    branch.length = length;
+                }
+
+                _ => unreachable!()
+            }
+
+            return (branch_node_idx, length);
+        }
+
+        // A zero-length result is always represented by one empty leaf. Keep the non-empty
+        // side where possible; if both sides are empty, retaining the left leaf gives the root
+        // the same default-attribute empty-rope representation as the old join path.
+        let (survivor, discarded) = if left_result.1 > 0 {
+            (left_result, right_result)
+        } else if right_result.1 > 0 {
+            (right_result, left_result)
+        } else {
+            (left_result, right_result)
+        };
+
+        debug_assert_eq!(discarded.1, 0);
+        debug_assert!(matches!(&self.nodes[discarded.0.idx()], RopeNode::Leaf(_, cells, _) if cells.is_empty()));
+        self.nodes[discarded.0.idx()].take();
+        self.free_nodes.push(discarded.0);
+
+        let mut survivor_node = self.nodes[survivor.0.idx()].take();
+        match &mut survivor_node {
+            RopeNode::Leaf(survivor_parent, _, _) => { *survivor_parent = parent; }
+            RopeNode::Branch(branch)              => { branch.parent = parent; }
+            RopeNode::Empty                       => { panic!("Replacement survivor was empty"); }
+        }
+        self.nodes[survivor.0.idx()] = survivor_node;
+
+        debug_assert!(matches!(&self.nodes[branch_node_idx.idx()], RopeNode::Branch(..)));
+        self.nodes[branch_node_idx.idx()].take();
+        self.free_nodes.push(branch_node_idx);
+
+        (survivor.0, survivor.1)
+    }
+
+    ///
+    /// Replaces a range that continues beyond its initial leaf. An explicit post-order stack
+    /// visits affected branches once, using their original lengths for offsets. Branch lengths
+    /// are then written once on the way back up, and empty branches are collapsed bottom-up.
+    ///
+    /// This avoids the old sequence of per-leaf ancestor updates, successor searches, and joins.
+    /// The explicit stack also keeps the operation safe on arbitrarily degenerate trees.
+    ///
+    fn replace_across_leaves<NewCells: Iterator<Item=Cell>>(
+        &mut self,
+        absolute_range: Range<usize>,
+        leaf_offset:    usize,
+        leaf_node_idx:  RopeNodeIndex,
+        leaf_len:       usize,
+        new_cells:      NewCells
+    ) {
+        enum Frame {
+            Visit {
+                node_idx: RopeNodeIndex,
+                offset:   usize
+            },
+            Emit(RopeNodeIndex, usize),
+            AfterLeft {
+                branch_idx:  RopeNodeIndex,
+                right_idx:   RopeNodeIndex,
+                right_offset: usize,
+                right_len:   usize,
+                visit_right: bool
+            },
+            AfterRight {
+                branch_idx:   RopeNodeIndex,
+                left_result:  (RopeNodeIndex, usize)
+            }
+        }
+
+        let overlaps = |offset: usize, len: usize| {
+            absolute_range.start < offset + len && absolute_range.end > offset
+        };
+        let contains_target = |offset: usize, len: usize| {
+            if leaf_len == 0 {
+                // An empty insertion leaf can lie exactly on a child boundary. Visiting both
+                // boundary paths is still O(depth); only the matching node index is modified.
+                leaf_offset >= offset && leaf_offset <= offset + len
+            } else {
+                leaf_offset >= offset && leaf_offset < offset + len
+            }
+        };
+
+        let root_node_idx = self.root_node_idx;
+        let mut new_cells  = Some(new_cells);
+        let mut stack      = vec![Frame::Visit { node_idx: root_node_idx, offset: 0 }];
+        let mut last_result = None;
+
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Emit(node_idx, len) => {
+                    last_result = Some((node_idx, len));
+                }
+
+                Frame::Visit { node_idx, offset } => {
+                    let node_len = self.nodes[node_idx.idx()].len();
+
+                    match &self.nodes[node_idx.idx()] {
+                        RopeNode::Leaf(..) => {
+                            let is_target = node_idx == leaf_node_idx;
+                            if !is_target && !overlaps(offset, node_len) {
+                                last_result = Some((node_idx, node_len));
+                                continue;
+                            }
+
+                            let start = absolute_range.start.saturating_sub(offset).min(node_len);
+                            let end   = absolute_range.end.saturating_sub(offset).min(node_len);
+                            debug_assert!(start <= end, "Replacement range was not ordered within its leaf");
+
+                            let new_len = match &mut self.nodes[node_idx.idx()] {
+                                RopeNode::Leaf(_, cells, attributes) => {
+                                    if is_target {
+                                        let replacement = new_cells.take().expect("Replacement leaf was visited more than once");
+                                        cells.splice(start..end, replacement);
+                                    } else {
+                                        cells.splice(start..end, iter::empty());
+                                    }
+
+                                    if cells.is_empty() {
+                                        *attributes = Arc::new(Attribute::default());
+                                    }
+
+                                    cells.len()
+                                }
+
+                                _ => unreachable!()
+                            };
+
+                            last_result = Some((node_idx, new_len));
+                        }
+
+                        RopeNode::Branch(branch) => {
+                            #[cfg(test)]
+                            record_edit_branch_visit();
+
+                            let left_idx   = branch.left;
+                            let right_idx  = branch.right;
+                            let left_len   = self.nodes[left_idx.idx()].len();
+                            let right_len  = self.nodes[right_idx.idx()].len();
+                            let right_offset = offset + left_len;
+
+                            let visit_left = contains_target(offset, left_len) || overlaps(offset, left_len);
+                            let visit_right = contains_target(right_offset, right_len) || overlaps(right_offset, right_len);
+                            debug_assert!(visit_left || visit_right, "Replacement did not intersect the current branch");
+
+                            stack.push(Frame::AfterLeft {
+                                branch_idx: node_idx,
+                                right_idx,
+                                right_offset,
+                                right_len,
+                                visit_right
+                            });
+
+                            if visit_left {
+                                stack.push(Frame::Visit { node_idx: left_idx, offset });
+                            } else {
+                                stack.push(Frame::Emit(left_idx, left_len));
+                            }
+                        }
+
+                        RopeNode::Empty => { panic!("Replacement encountered a free node"); }
+                    }
+                }
+
+                Frame::AfterLeft { branch_idx, right_idx, right_offset, right_len, visit_right } => {
+                    let left_result = last_result.take().expect("Missing left replacement result");
+                    stack.push(Frame::AfterRight { branch_idx, left_result });
+
+                    if visit_right {
+                        stack.push(Frame::Visit { node_idx: right_idx, offset: right_offset });
+                    } else {
+                        stack.push(Frame::Emit(right_idx, right_len));
+                    }
+                }
+
+                Frame::AfterRight { branch_idx, left_result } => {
+                    let right_result = last_result.take().expect("Missing right replacement result");
+                    last_result = Some(self.finish_replace_branch(branch_idx, left_result, right_result));
+                }
+            }
+        }
+
+        let (new_root_idx, _) = last_result.take().expect("Replacement produced no root result");
+        self.root_node_idx = new_root_idx;
+
+        debug_assert!(new_cells.is_none(), "Replacement leaf was not visited");
+        debug_assert!(self.nodes[new_root_idx.idx()].parent().is_none(), "Replacement root retained a parent");
     }
 
     ///
@@ -782,41 +1029,21 @@ where
             return;
         }
 
-        // Replace within the leaf node
-        self.replace_cells(leaf_node_idx, (absolute_range.start-leaf_offset)..(absolute_range.end-leaf_offset), new_cells);
-
-        // Move to the right in the tree to remove extra characters from the range in the event it overruns the leaf cell
         if leaf_pos + absolute_range.len() > leaf_len {
-            // Work out how many characters are remaining
-            let mut remaining_to_right  = absolute_range.len() - (leaf_len - leaf_pos);
+            self.replace_across_leaves(absolute_range, leaf_offset, leaf_node_idx, leaf_len, new_cells);
 
-            // Keep removing from the next node to the right until there is none left
-            let mut last_node_idx   = leaf_node_idx;
-            let mut empty_nodes     = vec![];
-            while remaining_to_right > 0 {
-                // Fetch the next node along
-                let next_node_idx   = match self.next_leaf_to_the_right(last_node_idx) { Some(node) => node, None => { break; } };
-
-                // Work out how many cells we can remove from this node
-                let next_node       = &self.nodes[next_node_idx.idx()];
-                let to_remove       = remaining_to_right.min(next_node.len());
-
-                // Remove the cells
-                self.replace_cells(next_node_idx, 0..to_remove, iter::empty());
-
-                // Add to the list of empty nodes if this cell is empty
-                if self.nodes[next_node_idx.idx()].len() == 0 {
-                    empty_nodes.push(next_node_idx);
-                }
-
-                // Move on if there are still remaining nodes to process
-                remaining_to_right  -= to_remove;
-                last_node_idx       = next_node_idx;
+            // Capping preserves the subtree length, so the lengths computed by the post-order
+            // traversal remain valid. The target may have been freed if it became empty.
+            if matches!(&self.nodes[leaf_node_idx.idx()], RopeNode::Leaf(..)) {
+                self.cap_leaf_size(leaf_node_idx);
             }
 
-            // Join any empty nodes that are left after this operation
-            empty_nodes.into_iter().for_each(|empty_cell_idx| self.join_to_right(empty_cell_idx));
+            self.verify_tree("Post multi-leaf replace");
+            return;
         }
+
+        // Replace within the leaf node
+        self.replace_cells(leaf_node_idx, (absolute_range.start-leaf_offset)..(absolute_range.end-leaf_offset), new_cells);
 
         // If the original target node is empty, join it to the right
         if self.nodes[leaf_node_idx.idx()].len() == 0 {
