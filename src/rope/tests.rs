@@ -19,10 +19,6 @@ impl Clone for CloneCountedCell {
     }
 }
 
-std::thread_local! {
-    static ATTRIBUTE_CLONE_COUNT: std::cell::Cell<usize> = std::cell::Cell::new(0);
-}
-
 fn assert_leaf_sizes<Cell, Attribute>(rope: &AttributedRope<Cell, Attribute>) {
     for node in &rope.nodes {
         if let RopeNode::Leaf(_, cells, _) = node {
@@ -47,16 +43,6 @@ where
         let log_leaves = (usize::BITS - (leaves - 1).leading_zeros()) as usize;
         assert!(depth <= 2 * log_leaves,
             "Depth {} is not logarithmic in {} leaves", depth, leaves);
-    }
-}
-
-#[derive(Default, PartialEq)]
-struct CloneCountedAttribute;
-
-impl Clone for CloneCountedAttribute {
-    fn clone(&self) -> Self {
-        ATTRIBUTE_CLONE_COUNT.with(|count| count.set(count.get() + 1));
-        CloneCountedAttribute
     }
 }
 
@@ -243,17 +229,15 @@ fn multi_leaf_replace_attributes_from_empty_insertion_leaf() {
 #[test]
 fn multi_leaf_replace_matches_model_for_all_small_ranges() {
     for leaf_layout in 0..2 {
-        for balanced in [false, true] {
             for explicit_attributes in [false, true] {
                 for start in 0..=8 {
                     for end in start..=8 {
                         for replacement_len in [0, 1, 3] {
                             let mut rope = AttributedRope::<_, usize>::from((0..8).collect::<Vec<_>>());
-                            rope.auto_rebalance = balanced;
                             let mut model = (0..8).map(|cell| (cell, 0usize)).collect::<Vec<_>>();
 
                             if leaf_layout == 0 {
-                                // One cell per leaf, initially degenerate before optional rebalancing.
+                                // One cell per leaf.
                                 for cell in 0..8 {
                                     rope.set_attributes(cell..(cell+1), cell + 1);
                                     model[cell].1 = cell + 1;
@@ -266,10 +250,6 @@ fn multi_leaf_replace_matches_model_for_all_small_ranges() {
                                         model[cell].1 = attribute;
                                     }
                                 }
-                            }
-
-                            if balanced {
-                                rope.rebalance();
                             }
 
                             let new_cells = (100..(100+replacement_len)).collect::<Vec<_>>();
@@ -290,7 +270,7 @@ fn multi_leaf_replace_matches_model_for_all_small_ranges() {
                             }
                             model.splice(start..end, new_cells.into_iter().map(|cell| (cell, attribute)));
 
-                            let context = format!("layout={leaf_layout}, balanced={balanced}, explicit={explicit_attributes}, range={start}..{end}, replacement_len={replacement_len}");
+                            let context = format!("layout={leaf_layout}, explicit={explicit_attributes}, range={start}..{end}, replacement_len={replacement_len}");
                             assert_eq!(
                                 rope.read_cells(0..rope.len()).cloned().collect::<Vec<_>>(),
                                 model.iter().map(|(cell, _)| *cell).collect::<Vec<_>>(),
@@ -309,7 +289,6 @@ fn multi_leaf_replace_matches_model_for_all_small_ranges() {
                         }
                     }
                 }
-            }
         }
     }
 }
@@ -751,325 +730,15 @@ fn joining_leaves_caps_the_result() {
 }
 
 #[test]
-fn rebalance_and_compact_caps_merged_attribute_runs() {
-    let cell_count = MAX_LEAF_LENGTH * 4 + 3;
-    let cells      = (0..cell_count).collect::<Vec<_>>();
-    let mut rope   = AttributedRope::<_, ()>::from(cells.clone());
-
-    rope.rebalance_and_compact();
-
-    let expected_leaves = 1 + (cell_count - 1) / MAX_LEAF_LENGTH;
-    assert_eq!(rope.leaf_count(), expected_leaves);
-    assert!(rope.depth() <= 3, "Five capped leaves should form a tree of depth at most 3");
-    assert_leaf_sizes(&rope);
-    assert!(rope.read_cells(0..cell_count).cloned().collect::<Vec<_>>() == cells);
-    assert!(rope.read_attributes(0) == (&(), 0..cell_count));
-}
-
-#[test]
-fn rebalance_empty_rope() {
-    let mut rope = AttributedRope::<u8, i64>::new();
-
-    rope.rebalance();
-
-    assert!(rope.len() == 0);
-    assert!(rope.read_cells(0..0).count() == 0);
-
-    // The rope should still be usable after rebalancing
-    rope.replace(0..0, vec![1, 2, 3]);
-    assert!(rope.read_cells(0..3).cloned().collect::<Vec<_>>() == vec![1, 2, 3]);
-}
-
-#[test]
-fn rebalance_and_compact_empty_rope() {
-    let mut rope = AttributedRope::<u8, i64>::new();
-
-    rope.rebalance_and_compact();
-
-    assert_eq!(rope.len(), 0);
-    assert_eq!(rope.read_cells(0..0).count(), 0);
-
-    rope.replace(0..0, vec![1, 2, 3]);
-    assert!(rope.read_cells(0..3).cloned().collect::<Vec<_>>() == vec![1, 2, 3]);
-}
-
-#[test]
-fn rebalance_preserves_contents_and_attributes() {
-    let mut rope = AttributedRope::<_, i64>::from(vec![1, 2, 3, 4, 5, 6, 7, 8]);
-
-    rope.set_attributes(1..3, 5);
-    rope.replace(2..4, vec![9, 10, 11]);
-    rope.replace_attributes(5..6, vec![42], 7);
-
-    let expected = rope.clone();
-    rope.rebalance();
-
-    // Equality compares contents and attributes rather than internal tree structure
-    assert!(rope == expected);
-
-    // Check the actual cell sequence and attributes are unchanged
-    assert!(rope.read_cells(0..rope.len()).cloned().collect::<Vec<_>>()
-        == expected.read_cells(0..expected.len()).cloned().collect::<Vec<_>>());
-
-    let mut pos = 0;
-    while pos < rope.len() {
-        assert!(rope.read_attributes(pos) == expected.read_attributes(pos));
-        pos = rope.read_attributes(pos).1.end;
-    }
-}
-
-#[test]
-fn rebalance_balances_a_degenerate_tree() {
-    // Give every cell a different attribute so the tree ends up with one leaf per cell
-    let mut rope = AttributedRope::<_, i64>::from(vec![1, 2, 3, 4, 5, 6, 7, 8]);
-    rope.auto_rebalance = false;
-
-    for cell in 0..8 {
-        rope.set_attributes(cell..(cell+1), cell as i64);
-    }
-
-    assert!(rope.leaf_count() == 8, "Expected one leaf per attribute run");
-    assert!(rope.depth() > 3, "Test rope should start off unbalanced (depth {})", rope.depth());
-
-    rope.rebalance();
-
-    // 8 runs can be arranged in a tree of depth 3 (ceil(log2(8)))
-    assert!(rope.leaf_count() == 8, "Rebalancing should not change the number of runs");
-    assert!(rope.depth() <= 3, "Rebalanced rope is too deep: {}", rope.depth());
-
-    // The contents and attributes should be unchanged
-    assert!(rope.read_cells(0..8).cloned().collect::<Vec<_>>() == vec![1, 2, 3, 4, 5, 6, 7, 8]);
-    for cell in 0..8 {
-        assert!(rope.read_attributes(cell) == (&(cell as i64), cell..(cell+1)),
-            "Attributes changed at cell {}", cell);
-    }
-}
-
-#[test]
-fn rebalance_preserves_adjacent_leaves_with_matching_attributes() {
-    let mut rope = AttributedRope::<i32, i32>::from(vec![1, 2, 3, 4, 5, 6, 7, 8]);
-
-    // Create equal-valued attributes with distinct Arc allocations in every leaf
-    for pos in 0..8 {
-        rope.set_attributes(pos..pos+1, 7);
-    }
-
-    assert_eq!(rope.leaf_count(), 8);
-    let cell_ptrs = (0..8)
-        .map(|pos| rope.read_cells(pos..pos+1).next().unwrap() as *const i32)
-        .collect::<Vec<_>>();
-    let attribute_ptrs = (0..8)
-        .map(|pos| rope.read_attributes(pos).0 as *const i32)
-        .collect::<Vec<_>>();
-
-    rope.rebalance();
-
-    // Structural rebalancing must not coalesce leaves, even when their attributes match
-    assert_eq!(rope.leaf_count(), 8);
-    assert!(rope.depth() <= 3);
-    let new_cell_ptrs = (0..8)
-        .map(|pos| rope.read_cells(pos..pos+1).next().unwrap() as *const i32)
-        .collect::<Vec<_>>();
-    assert_eq!(new_cell_ptrs, cell_ptrs, "Structural rebalancing replaced a leaf allocation");
-    let new_attribute_ptrs = (0..8)
-        .map(|pos| rope.read_attributes(pos).0 as *const i32)
-        .collect::<Vec<_>>();
-    assert_eq!(new_attribute_ptrs, attribute_ptrs, "Structural rebalancing replaced an attribute allocation");
-
-    assert!(rope.read_cells(0..8).cloned().collect::<Vec<_>>() == vec![1, 2, 3, 4, 5, 6, 7, 8]);
-    assert!(rope.read_attributes(0) == (&7, 0..8));
-}
-
-#[test]
-fn rebalance_and_compact_combines_adjacent_runs_with_matching_attributes() {
-    let mut rope = AttributedRope::<_, ()>::from(vec![1, 2, 3, 4, 5, 6, 7, 8]);
-
-    for pos in 1..8 {
-        rope.split_at(pos);
-    }
-
-    assert_eq!(rope.leaf_count(), 8);
-
-    rope.rebalance_and_compact();
-
-    assert_eq!(rope.leaf_count(), 1, "Adjacent runs with the same attributes should be merged");
-    assert_eq!(rope.depth(), 0);
-
-    assert!(rope.read_cells(0..8).cloned().collect::<Vec<_>>() == vec![1, 2, 3, 4, 5, 6, 7, 8]);
-    assert!(rope.read_attributes(0) == (&(), 0..8));
-}
-
-#[test]
-fn rebalance_is_idempotent() {
-    let mut rope = AttributedRope::<_, i64>::from(vec![1, 2, 3, 4, 5, 6, 7, 8]);
-    rope.auto_rebalance = false;
-
-    for cell in 0..8 {
-        rope.set_attributes(cell..(cell+1), cell as i64);
-    }
-
-    rope.rebalance();
-
-    let expected = rope.clone();
-    let depth    = rope.depth();
-
-    rope.rebalance();
-
-    assert!(rope == expected);
-    assert!(rope.depth() == depth);
-}
-
-#[test]
-fn editing_after_rebalance_matches_editing_without_rebalance() {
-    let mut rebalanced = AttributedRope::<_, i64>::from(vec![1, 2, 3, 4, 5, 6, 7, 8]);
-    let mut reference  = rebalanced.clone();
-    rebalanced.auto_rebalance = false;
-
-    for cell in 0..8 {
-        rebalanced.set_attributes(cell..(cell+1), cell as i64);
-        reference.set_attributes(cell..(cell+1), cell as i64);
-    }
-
-    rebalanced.rebalance();
-    rebalanced.auto_rebalance = true;
-
-    // The two ropes start out equal, and should stay equal as they are edited
-    assert!(rebalanced == reference);
-
-    rebalanced.replace(2..4, vec![9, 10, 11]);
-    reference.replace(2..4, vec![9, 10, 11]);
-    assert!(rebalanced == reference);
-
-    rebalanced.set_attributes(0..2, 5);
-    reference.set_attributes(0..2, 5);
-    assert!(rebalanced == reference);
-
-    rebalanced.replace_attributes(5..6, vec![42], 6);
-    reference.replace_attributes(5..6, vec![42], 6);
-    assert!(rebalanced == reference);
-
-    let rebalanced_cells = rebalanced.read_cells(0..rebalanced.len()).cloned().collect::<Vec<_>>();
-    let reference_cells  = reference.read_cells(0..reference.len()).cloned().collect::<Vec<_>>();
-    assert!(rebalanced_cells == reference_cells);
-}
-
-#[test]
-fn rebalance_balances_large_rope() {
-    // Build a large rope with one run per cell (so the tree starts off degenerate)
-    let mut rope = AttributedRope::<usize, usize>::new();
-    rope.auto_rebalance = false;
-    for cell in 0..256 {
-        let pos = rope.len();
-        rope.replace_attributes(pos..pos, vec![cell], cell);
-    }
-
-    assert!(rope.leaf_count() == 256);
-    assert!(rope.depth() > 8);
-
-    rope.rebalance();
-
-    // 256 runs can be arranged in a tree of depth 8 (ceil(log2(256)))
-    assert!(rope.leaf_count() == 256);
-    assert!(rope.depth() <= 8, "Rebalanced rope is too deep: {}", rope.depth());
-
-    assert!(rope.read_cells(0..256).cloned().collect::<Vec<_>>() == (0..256).collect::<Vec<_>>());
-    for cell in 0..256 {
-        assert!(rope.read_attributes(cell) == (&cell, cell..(cell+1)));
-    }
-}
-
-#[test]
-fn rebalance_balances_non_power_of_two_run_counts() {
-    // Non-power-of-two run counts exercise the midpoint split in the tree builder
-    for num_runs in [1usize, 2, 3, 5, 6, 7, 9, 15, 16, 17] {
-        // Give every cell a distinct, non-default attribute so no runs are merged together
-        let mut rope = AttributedRope::<usize, usize>::new();
-        rope.auto_rebalance = false;
-        for cell in 0..num_runs {
-            let pos = rope.len();
-            rope.replace_attributes(pos..pos, vec![cell], cell + 1);
-        }
-
-        rope.rebalance();
-
-        assert!(rope.leaf_count() == num_runs, "Expected {} leaves", num_runs);
-
-        // A balanced tree over n leaves has depth ceil(log2(n))
-        let max_depth = (usize::BITS - (num_runs - 1).leading_zeros()) as usize;
-        assert!(rope.depth() <= max_depth,
-            "Rebalanced rope with {} runs is too deep (depth {}, max {})", num_runs, rope.depth(), max_depth);
-
-        // Contents and attributes are preserved
-        assert!(rope.read_cells(0..num_runs).cloned().collect::<Vec<_>>() == (0..num_runs).collect::<Vec<_>>());
-        for cell in 0..num_runs {
-            assert!(rope.read_attributes(cell) == (&(cell+1), cell..(cell+1)));
-        }
-    }
-}
-
-#[test]
-fn rebalance_collects_runs_in_linear_time_on_a_degenerate_tree() {
-    const RUN_COUNT: usize = 64;
-
-    // Appending distinct runs at the end creates a tree with depth RUN_COUNT-1
-    let mut rope = AttributedRope::<usize, usize>::new();
-    rope.auto_rebalance = false;
-    for cell in 0..RUN_COUNT {
-        let pos = rope.len();
-        rope.replace_attributes(pos..pos, vec![cell], cell);
-    }
-    assert!(rope.depth() == RUN_COUNT - 1);
-
-    reset_find_leaf_branch_visits();
-    rope.rebalance();
-
-    // Collecting the runs must not repeatedly descend through the degenerate tree. A linear
-    // traversal needs O(RUN_COUNT) branch visits; repeatedly calling find_leaf needs O(n²).
-    let branch_visits = find_leaf_branch_visits();
-    assert!(branch_visits <= RUN_COUNT * 4,
-        "Rebalancing {} runs visited {} branches (expected at most {})",
-        RUN_COUNT, branch_visits, RUN_COUNT * 4);
-}
-
-#[test]
-fn rebalance_and_compact_reuses_a_leaf_that_is_already_a_complete_run() {
-    let mut cells = Vec::with_capacity(100);
-    cells.extend(0..37u64);
-
-    let mut rope = AttributedRope::<u64, usize>::from(cells);
-    let (cell_ptr, cell_capacity, attribute_ptr) = match &rope.nodes[0] {
-        RopeNode::Leaf(_, cells, attributes) => {
-            (cells.as_ptr(), cells.capacity(), std::sync::Arc::as_ptr(attributes))
-        }
-        _ => panic!("Expected a single leaf"),
-    };
-
-    rope.rebalance_and_compact();
-
-    let (new_cell_ptr, new_cell_capacity, new_attribute_ptr) = match &rope.nodes[0] {
-        RopeNode::Leaf(_, cells, attributes) => {
-            (cells.as_ptr(), cells.capacity(), std::sync::Arc::as_ptr(attributes))
-        }
-        _ => panic!("Expected a single leaf"),
-    };
-
-    assert_eq!(new_cell_ptr, cell_ptr, "Rebalancing replaced the cell allocation");
-    assert_eq!(new_cell_capacity, cell_capacity, "Rebalancing changed the cell capacity");
-    assert_eq!(new_attribute_ptr, attribute_ptr, "Rebalancing replaced the attribute allocation");
-    assert!(rope.read_cells(0..rope.len()).cloned().collect::<Vec<_>>() == (0..37u64).collect::<Vec<_>>());
-}
-
-#[test]
 fn multi_leaf_replace_visits_each_branch_once() {
     const RUN_COUNT: usize = 64;
 
     let mut rope = AttributedRope::<usize, usize>::new();
-    rope.auto_rebalance = false;
     for cell in 0..RUN_COUNT {
         let pos = rope.len();
         rope.replace_attributes(pos..pos, vec![cell], cell);
     }
-    assert_eq!(rope.depth(), RUN_COUNT - 1);
+    assert_avl(&rope);
 
     reset_edit_branch_visits();
     rope.replace(0..RUN_COUNT, vec![]);
@@ -1083,63 +752,20 @@ fn multi_leaf_replace_visits_each_branch_once() {
 }
 
 #[test]
-fn rebalance_does_not_clone_cells() {
-    const CELL_COUNT: usize = 64;
-
-    let clone_count = std::rc::Rc::new(std::cell::Cell::new(0));
-    let cells = (0..CELL_COUNT).map(|value| CloneCountedCell {
-        value:          value,
-        clone_count:    std::rc::Rc::clone(&clone_count),
-    }).collect::<Vec<_>>();
-
-    let mut rope = AttributedRope::<_, usize>::from(cells);
-    rope.auto_rebalance = false;
-    for cell in 0..CELL_COUNT {
-        rope.set_attributes(cell..(cell+1), cell);
-    }
-    clone_count.set(0);
-
-    rope.rebalance();
-
-    // Reading the values directly does not invoke Clone
-    assert!(rope.read_cells(0..rope.len()).map(|cell| cell.value).collect::<Vec<_>>()
-        == (0..CELL_COUNT).collect::<Vec<_>>());
-    for cell in 0..CELL_COUNT {
-        assert!(rope.read_attributes(cell) == (&cell, cell..(cell+1)));
-    }
-    assert!(clone_count.get() == 0,
-        "Rebalancing cloned {} cells instead of moving the existing cells", clone_count.get());
-}
-
-#[test]
-fn capping_and_rebalancing_do_not_clone_cells() {
+fn capping_does_not_clone_cells() {
     let clone_count = std::rc::Rc::new(std::cell::Cell::new(0));
     let cells = (0..MAX_LEAF_LENGTH * 2 + 1).map(|value| CloneCountedCell {
         value,
         clone_count:    std::rc::Rc::clone(&clone_count),
     }).collect::<Vec<_>>();
 
-    let mut rope = AttributedRope::<_, usize>::from(cells);
+    let rope = AttributedRope::<_, usize>::from(cells);
     assert!(clone_count.get() == 0, "Capping leaves cloned {} cells", clone_count.get());
-
-    rope.rebalance();
 
     assert!(rope.read_cells(0..rope.len()).map(|cell| cell.value).collect::<Vec<_>>()
         == (0..MAX_LEAF_LENGTH * 2 + 1).collect::<Vec<_>>());
     assert!(clone_count.get() == 0,
-        "Capping and rebalancing cloned {} cells instead of moving them", clone_count.get());
-}
-
-#[test]
-fn rebalance_does_not_reclone_attributes_for_an_unchanged_run() {
-    let mut rope = AttributedRope::<u8, CloneCountedAttribute>::from(vec![1; MAX_LEAF_LENGTH * 2 + 1]);
-    ATTRIBUTE_CLONE_COUNT.with(|count| count.set(0));
-
-    rope.rebalance();
-
-    let clone_count = ATTRIBUTE_CLONE_COUNT.with(|count| count.get());
-    assert!(clone_count == 0,
-        "Rebalancing cloned an unchanged attribute {} times instead of reusing its Arc", clone_count);
+        "Capping cloned {} cells instead of moving them", clone_count.get());
 }
 
 #[test]
@@ -1202,8 +828,18 @@ fn leaf_cap_random_edits_match_model() {
                     }
                 }
 
-                3 => rope.rebalance(),
-                _ => rope.rebalance_and_compact(),
+                3 => {
+                    rope.replace(start..end, vec![]);
+                    model.drain(start..end);
+                }
+
+                _ => {
+                    let attribute = step % 11;
+                    rope.set_attributes(start..end, attribute);
+                    for cell in &mut model[start..end] {
+                        cell.1 = attribute;
+                    }
+                }
             }
         }
 

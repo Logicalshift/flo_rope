@@ -97,15 +97,6 @@ fn retention_report(count: usize) {
     let delete_time = start.elapsed();
     let deleted_live = live() - baseline;
 
-    // Measure additional allocation needed by compaction from the deleted state.
-    reset_peak();
-    let compaction_baseline = live();
-    let start = Instant::now();
-    rope.rebalance();
-    let rebalance_time = start.elapsed();
-    let rebalance_peak = peak() - compaction_baseline;
-    let rebalanced_live = live() - baseline;
-
     println!("\nretention: {count} distinct one-cell runs");
     println!(
         "  built:      live {:>9} B ({:>8.3} MiB), peak {:>9} B ({:>8.3} MiB)",
@@ -120,13 +111,6 @@ fn retention_report(count: usize) {
         mib(deleted_live),
         deleted_live as f64 * 100.0 / built_live as f64,
         delete_time
-    );
-    println!(
-        "  rebalanced: live {:>9} B ({:>8.3} MiB), additional peak {:>9} B; time {:?}",
-        rebalanced_live,
-        mib(rebalanced_live),
-        rebalance_peak,
-        rebalance_time
     );
 
     drop(black_box(rope));

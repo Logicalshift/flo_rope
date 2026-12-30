@@ -1,11 +1,8 @@
 //! Timing benchmarks for the performance characteristics in `PERFORMANCE.md`.
 //!
 //! Run with `cargo bench --bench attributed_rope`. Compare the scaling between
-//! input sizes, not just absolute times. Editing keeps the tree AVL-balanced, so
-//! templates labelled `automatic` have AVL shape while `rebalanced` templates have
-//! been rebuilt into a perfectly balanced tree. Deliberately degenerate trees are
-//! constructed only by internal tests with automatic balancing suspended.
-//! Construction, rebalancing, and iteration groups protect workloads whose
+//! input sizes, not just absolute times. Editing keeps the tree AVL-balanced
+//! automatically. Construction and iteration groups protect workloads whose
 //! trade-offs differ from random-access performance.
 
 use criterion::{BenchmarkId, Criterion, Throughput};
@@ -155,8 +152,7 @@ fn random_ops(count: usize) -> Vec<BenchOp> {
 
 fn bench_random_edits(criterion: &mut Criterion) {
     let ops = random_ops(500);
-    let mut template = distinct_rope(1024);
-    template.rebalance();
+    let template = distinct_rope(1024);
 
     let mut group = criterion.benchmark_group("edit_random_balanced");
     group.throughput(Throughput::Elements(ops.len() as u64));
@@ -188,103 +184,24 @@ fn bench_delete_all(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("edit_delete_all");
 
     for count in [500, 1_000, 2_000] {
-        let automatic = distinct_rope(count);
-        let mut rebalanced = automatic.clone();
-        rebalanced.rebalance();
-
+        let template = distinct_rope(count);
         group.throughput(Throughput::Elements(count as u64));
-        for (name, template) in [("automatic", automatic), ("rebalanced", rebalanced)] {
-            group.bench_with_input(
-                BenchmarkId::new(name, count),
-                &template,
-                |bencher, template| {
-                    bencher.iter_custom(|iterations| {
-                        let mut total = Duration::ZERO;
+        group.bench_with_input(BenchmarkId::from_parameter(count), &template, |bencher, template| {
+            bencher.iter_custom(|iterations| {
+                let mut total = Duration::ZERO;
 
-                        for _ in 0..iterations {
-                            // Cloning the template is setup, not part of the deletion timing.
-                            let mut rope = template.clone();
-                            let start = Instant::now();
-                            rope.replace(0..count, iter::empty());
-                            total += start.elapsed();
-                            drop(black_box(rope));
-                        }
+                for _ in 0..iterations {
+                    // Cloning the template is setup, not part of the deletion timing.
+                    let mut rope = template.clone();
+                    let start = Instant::now();
+                    rope.replace(0..count, iter::empty());
+                    total += start.elapsed();
+                    drop(black_box(rope));
+                }
 
-                        total
-                    });
-                },
-            );
-        }
-    }
-
-    group.finish();
-}
-
-fn bench_rebalance(criterion: &mut Criterion) {
-    const COUNT: usize = 2_000;
-
-    let mut group = criterion.benchmark_group("rebalance");
-    group.throughput(Throughput::Elements(COUNT as u64));
-
-    let automatic = distinct_rope(COUNT);
-    let mut rebalanced = automatic.clone();
-    rebalanced.rebalance();
-
-    for (name, template) in [("automatic", automatic), ("rebalanced", rebalanced)] {
-        group.bench_with_input(
-            BenchmarkId::new(name, COUNT),
-            &template,
-            |bencher, template| {
-                bencher.iter_custom(|iterations| {
-                    let mut total = Duration::ZERO;
-
-                    for _ in 0..iterations {
-                        let mut rope = template.clone();
-                        let start = Instant::now();
-                        rope.rebalance();
-                        total += start.elapsed();
-                        drop(black_box(rope));
-                    }
-
-                    total
-                });
-            },
-        );
-    }
-
-    group.finish();
-}
-
-fn bench_rebalance_and_compact(criterion: &mut Criterion) {
-    const COUNT: usize = 2_000;
-
-    let mut group = criterion.benchmark_group("rebalance_and_compact");
-    group.throughput(Throughput::Elements(COUNT as u64));
-
-    let fragmented = fragmented_rope(COUNT);
-    let mut compacted = fragmented.clone();
-    compacted.rebalance_and_compact();
-
-    for (name, template) in [("fragmented", fragmented), ("already_compacted", compacted)] {
-        group.bench_with_input(
-            BenchmarkId::new(name, COUNT),
-            &template,
-            |bencher, template| {
-                bencher.iter_custom(|iterations| {
-                    let mut total = Duration::ZERO;
-
-                    for _ in 0..iterations {
-                        let mut rope = template.clone();
-                        let start = Instant::now();
-                        rope.rebalance_and_compact();
-                        total += start.elapsed();
-                        drop(black_box(rope));
-                    }
-
-                    total
-                });
-            },
-        );
+                total
+            });
+        });
     }
 
     group.finish();
@@ -297,24 +214,19 @@ fn bench_point_reads(criterion: &mut Criterion) {
     let positions = (0..LOOKUPS)
         .map(|index| index.wrapping_mul(7_919) % COUNT)
         .collect::<Vec<_>>();
-    let automatic = distinct_rope(COUNT);
-    let mut rebalanced = automatic.clone();
-    rebalanced.rebalance();
-
+    let rope = distinct_rope(COUNT);
     let mut group = criterion.benchmark_group("read_point");
     group.throughput(Throughput::Elements(LOOKUPS as u64));
 
-    for (name, rope) in [("automatic", automatic), ("rebalanced", rebalanced)] {
-        group.bench_with_input(BenchmarkId::new(name, COUNT), &rope, |bencher, rope| {
-            bencher.iter(|| {
-                let mut checksum = 0;
-                for &pos in &positions {
-                    checksum += *rope.read_cells(pos..pos + 1).next().unwrap();
-                }
-                black_box(checksum)
-            });
+    group.bench_with_input(BenchmarkId::from_parameter(COUNT), &rope, |bencher, rope| {
+        bencher.iter(|| {
+            let mut checksum = 0;
+            for &pos in &positions {
+                checksum += *rope.read_cells(pos..pos + 1).next().unwrap();
+            }
+            black_box(checksum)
         });
-    }
+    });
 
     group.finish();
 }
@@ -322,18 +234,13 @@ fn bench_point_reads(criterion: &mut Criterion) {
 fn bench_full_scans(criterion: &mut Criterion) {
     const COUNT: usize = 4_000;
 
-    let automatic = distinct_rope(COUNT);
-    let mut rebalanced = automatic.clone();
-    rebalanced.rebalance();
-
+    let rope = distinct_rope(COUNT);
     let mut group = criterion.benchmark_group("read_full_scan_distinct_runs");
     group.throughput(Throughput::Elements(COUNT as u64));
 
-    for (name, rope) in [("automatic", automatic), ("rebalanced", rebalanced)] {
-        group.bench_with_input(BenchmarkId::new(name, COUNT), &rope, |bencher, rope| {
-            bencher.iter(|| black_box(sum_cells(rope, COUNT)));
-        });
-    }
+    group.bench_with_input(BenchmarkId::from_parameter(COUNT), &rope, |bencher, rope| {
+        bencher.iter(|| black_box(sum_cells(rope, COUNT)));
+    });
 
     group.finish();
 }
@@ -342,25 +249,13 @@ fn bench_attribute_extents(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("read_attribute_extent");
 
     for count in [500, 1_000, 2_000, 4_000] {
-        // Structural rebalancing preserves the fragments; compaction coalesces them.
-        let fragmented = fragmented_rope(count);
-        let mut rebalanced = fragmented.clone();
-        rebalanced.rebalance();
-        let mut compacted = fragmented.clone();
-        compacted.rebalance_and_compact();
-
-        for (name, rope) in [
-            ("fragmented", fragmented),
-            ("rebalanced", rebalanced),
-            ("compacted", compacted),
-        ] {
-            group.bench_with_input(BenchmarkId::new(name, count), &rope, |bencher, rope| {
-                bencher.iter(|| {
-                    let (attribute, extent) = rope.read_attributes(0);
-                    black_box((attribute, extent))
-                });
+        let rope = fragmented_rope(count);
+        group.bench_with_input(BenchmarkId::from_parameter(count), &rope, |bencher, rope| {
+            bencher.iter(|| {
+                let (attribute, extent) = rope.read_attributes(0);
+                black_box((attribute, extent))
             });
-        }
+        });
     }
 
     group.finish();
@@ -505,8 +400,6 @@ fn main() {
     bench_append_same_attribute(&mut criterion);
     bench_random_edits(&mut criterion);
     bench_delete_all(&mut criterion);
-    bench_rebalance(&mut criterion);
-    bench_rebalance_and_compact(&mut criterion);
     bench_point_reads(&mut criterion);
     bench_full_scans(&mut criterion);
     bench_attribute_extents(&mut criterion);

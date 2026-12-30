@@ -44,12 +44,12 @@ std::thread_local! {
     static AVL_ROTATION_COUNT: std::cell::Cell<usize> = std::cell::Cell::new(0);
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "serde"))]
 pub(super) fn reset_find_leaf_branch_visits() {
     FIND_LEAF_BRANCH_VISITS.with(|visits| visits.set(0));
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "serde"))]
 pub(super) fn find_leaf_branch_visits() -> usize {
     FIND_LEAF_BRANCH_VISITS.with(|visits| visits.get())
 }
@@ -112,11 +112,7 @@ pub struct AttributedRope<Cell, Attribute> {
     root_node_idx: RopeNodeIndex,
 
     /// List of nodes that are not being used
-    free_nodes: Vec<RopeNodeIndex>,
-
-    /// Tests can suspend rotations to construct deliberately degenerate trees
-    #[cfg(test)]
-    pub(super) auto_rebalance: bool,
+    free_nodes: Vec<RopeNodeIndex>
 }
 
 impl<Cell, Attribute> AttributedRope<Cell, Attribute> 
@@ -131,16 +127,13 @@ where
         AttributedRope {
             nodes:          vec![RopeNode::Leaf(None, vec![], Arc::new(Attribute::default()))],
             root_node_idx:  RopeNodeIndex::new(0),
-            free_nodes:     vec![],
-
-            #[cfg(test)]
-            auto_rebalance: true
+            free_nodes:     vec![]
         }
     }
 
     ///
-    /// Verifies arena membership, parent links, cached metadata, and (when enabled) AVL balance.
-    /// The traversal is iterative so this is also safe for deliberately degenerate test trees.
+    /// Verifies arena membership, parent links, cached metadata, and AVL balance.
+    /// The traversal is iterative so it does not depend on recursion depth.
     ///
     #[cfg(test)]
     pub(super) fn verify_tree(&self, why: &'static str) {
@@ -165,10 +158,8 @@ where
                     assert_eq!(branch.length, left.len() + right.len(), "Incorrect branch length: {}", why);
                     assert_eq!(branch.height, left.height().max(right.height()) + 1, "Incorrect branch height: {}", why);
 
-                    if self.rebalancing_enabled() {
-                        let balance = left.height() as i16 - right.height() as i16;
-                        assert!(balance.abs() <= 1, "AVL balance factor {} at node {}: {}", balance, node_idx, why);
-                    }
+                    let balance = left.height() as i16 - right.height() as i16;
+                    assert!(balance.abs() <= 1, "AVL balance factor {} at node {}: {}", balance, node_idx, why);
                 }
             }
         }
@@ -218,10 +209,7 @@ where
             return AttributedRope {
                 nodes:          vec![RopeNode::Leaf(None, cells.collect(), Arc::new(Attribute::default()))],
                 root_node_idx:  RopeNodeIndex::new(0),
-                free_nodes:     vec![],
-
-                #[cfg(test)]
-                auto_rebalance: true
+                free_nodes:     vec![]
             };
         }
 
@@ -256,15 +244,6 @@ where
     ///
     fn root_node<'a>(&'a self) -> &'a RopeNode<Cell, Attribute> {
         &self.nodes[self.root_node_idx.idx()]
-    }
-
-    #[inline]
-    fn rebalancing_enabled(&self) -> bool {
-        #[cfg(test)]
-        { self.auto_rebalance }
-
-        #[cfg(not(test))]
-        { true }
     }
 
     /// Returns the children and parent of a branch without holding a borrow into the arena.
@@ -413,10 +392,6 @@ where
     /// The returned subtree root remains attached to the branch's original parent.
     fn rebalance_node(&mut self, node_idx: RopeNodeIndex) -> RopeNodeIndex {
         self.refresh_branch(node_idx);
-
-        if !self.rebalancing_enabled() {
-            return node_idx;
-        }
 
         let (left_idx, right_idx, _) = self.branch_parts(node_idx);
         let left_height  = self.nodes[left_idx.idx()].height() as i16;
@@ -1438,103 +1413,11 @@ where
     }
 
     ///
-    /// Rebuilds the tree of this rope so that it is balanced, without compacting attribute runs
-    ///
-    /// Editing keeps the tree AVL-balanced automatically. This method additionally rebuilds a
-    /// perfectly balanced tree and releases unused arena slots, which can be useful after a batch
-    /// of edits or before measuring memory usage.
-    ///
-    /// This only changes the tree topology. Non-empty leaves are reused as-is, preserving their
-    /// cell allocations, capacities, boundaries, and attribute Arcs. Adjacent leaves are not
-    /// combined even when their attributes compare equal, and no cells are visited or moved.
-    /// Empty leaves are discarded. The running time is O(L), where L is the number of leaves.
-    ///
-    /// Use `rebalance_and_compact` to also combine adjacent equal-attribute runs and split oversized runs.
-    ///
-    pub fn rebalance(&mut self) {
-        // Take the old nodes so the leaves and attribute Arcs can be moved into the new tree
-        let mut old_nodes = mem::take(&mut self.nodes);
-        let leaves        = Self::take_leaves(&mut old_nodes, self.root_node_idx);
-
-        self.rebuild_balanced(leaves, "post-rebalance");
-    }
-
-    ///
-    /// Combines adjacent leaves with matching attributes and splits runs into bounded leaves
-    ///
-    /// Unlike `rebalance`, this operation may move cells and replace their allocations. Complete
-    /// bounded runs are reused where possible. The resulting leaves are arranged in a balanced
-    /// tree, and the sequence of cells and their effective attributes are preserved.
-    ///
-    pub fn rebalance_and_compact(&mut self) {
-        let mut old_nodes = mem::take(&mut self.nodes);
-        let leaves        = Self::take_leaves(&mut old_nodes, self.root_node_idx);
-        let runs          = Self::combine_runs(leaves);
-
-        self.rebuild_balanced(runs, "post-run-compaction");
-    }
-
-    ///
-    /// Replaces the node arena with a balanced tree containing the supplied leaves in order
-    ///
-    fn rebuild_balanced(&mut self, leaves: Vec<(Vec<Cell>, Arc<Attribute>)>, why: &'static str) {
-        let leaf_count = leaves.len();
-
-        // A tree with n leaves has n-1 branch nodes. Empty ropes have one empty leaf instead.
-        let node_capacity = if leaf_count == 0 { 1 } else { leaf_count.saturating_mul(2) - 1 };
-        let mut nodes     = Vec::with_capacity(node_capacity);
-
-        let root_node_idx = if leaf_count == 0 {
-            // Empty ropes are represented by a single empty leaf node with the default attributes
-            nodes.push(RopeNode::Leaf(None, vec![], Arc::new(Attribute::default())));
-            RopeNodeIndex::new(0)
-        } else {
-            let mut leaves = leaves.into_iter();
-            Self::build_balanced_tree(&mut leaves, leaf_count, &mut nodes)
-        };
-
-        // Replace the tree, discarding all of the old nodes
-        self.nodes          = nodes;
-        self.root_node_idx  = root_node_idx;
-        self.free_nodes     = vec![];
-
-        self.verify_tree(why);
-    }
-
-    ///
-    /// Takes the non-empty leaves from a tree in order without combining or splitting them
-    ///
-    fn take_leaves(nodes: &mut [RopeNode<Cell, Attribute>], root_node_idx: RopeNodeIndex) -> Vec<(Vec<Cell>, Arc<Attribute>)> {
-        // An explicit stack avoids recursion on degenerate trees. Push right before left so the
-        // leaves are taken in rope order.
-        let mut leaves  = vec![];
-        let mut pending = vec![root_node_idx];
-
-        while let Some(node_idx) = pending.pop() {
-            match nodes[node_idx.idx()].take() {
-                RopeNode::Leaf(_, cells, attributes) => {
-                    if !cells.is_empty() {
-                        leaves.push((cells, attributes));
-                    }
-                }
-
-                RopeNode::Branch(branch) => {
-                    pending.push(branch.right);
-                    pending.push(branch.left);
-                }
-
-                RopeNode::Empty => {}
-            }
-        }
-
-        leaves
-    }
-
-    ///
     /// Combines adjacent leaves with matching attributes and splits the result into leaves no
     /// larger than `MAX_LEAF_LENGTH`. Cells are moved without cloning, and chunks of a split run
     /// share their attribute Arc.
     ///
+    #[cfg(feature = "serde")]
     fn combine_runs(leaves: Vec<(Vec<Cell>, Arc<Attribute>)>) -> Vec<(Vec<Cell>, Arc<Attribute>)> {
         // Work out the final attribute run sizes before moving any cells. This lets each output
         // leaf allocate once, avoiding both repeated reallocations and cloning the cells.
@@ -1622,6 +1505,7 @@ where
     /// Builds a balanced tree by consuming (cells, attributes) leaves in order, appending the nodes
     /// to `nodes` and returning the index of the root of the resulting tree
     ///
+    #[cfg(feature = "serde")]
     fn build_balanced_tree(leaves: &mut std::vec::IntoIter<(Vec<Cell>, Arc<Attribute>)>, leaf_count: usize, nodes: &mut Vec<RopeNode<Cell, Attribute>>) -> RopeNodeIndex {
         assert!(leaf_count > 0, "Cannot build a balanced tree with no leaves");
 
@@ -1663,6 +1547,7 @@ where
     ///
     /// Updates the parent of a node in a list of nodes
     ///
+    #[cfg(feature = "serde")]
     fn set_node_parent(nodes: &mut [RopeNode<Cell, Attribute>], node_idx: RopeNodeIndex, parent: RopeNodeIndex) {
         match &mut nodes[node_idx.idx()] {
             RopeNode::Leaf(parent_idx, _, _)    => { *parent_idx = Some(parent); }
@@ -1991,10 +1876,7 @@ where
         let rope = AttributedRope {
             nodes,
             root_node_idx,
-            free_nodes:     vec![],
-
-            #[cfg(test)]
-            auto_rebalance: true
+            free_nodes:     vec![]
         };
 
         rope.verify_tree("post from_attribute_runs");
